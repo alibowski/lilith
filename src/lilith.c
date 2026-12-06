@@ -5851,8 +5851,10 @@ zoom_frame(Monitor *m)
 	end_pan_x = m->zoom_anchor_fx - m->zoom_anchor_lx * target_s;
 	end_pan_y = m->zoom_anchor_fy - m->zoom_anchor_ly * target_s;
 
+	/* wlr_output.refresh also covers custom modes, where current_mode is
+	 * NULL (headless/nested outputs); fall back to 60 Hz if unknown. */
 	m->zoom_anim_t += 1.0 / (zoomduration *
-		((double)m->wlr_output->current_mode->refresh / 1000.0));
+		((m->wlr_output->refresh > 0 ? m->wlr_output->refresh : 60000) / 1000.0));
 	if (m->zoom_anim_t > 1.0)
 		m->zoom_anim_t = 1.0;
 
