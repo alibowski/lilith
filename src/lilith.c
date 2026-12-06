@@ -80,7 +80,10 @@
 #define MAX(A, B)               ((A) > (B) ? (A) : (B))
 #define MIN(A, B)               ((A) < (B) ? (A) : (B))
 #define CLEANMASK(mask)         (mask & ~WLR_MODIFIER_CAPS)
-#define VISIBLEON(C, M)         ((M) && (C)->mon == (M) && ((C)->tags & (M)->tagset[(M)->seltags]))
+/* ONVIEW: on a tag shown on M (it moves with the canvas); VISIBLEON: also
+ * not minimised, i.e. actually shown, focusable and laid out */
+#define ONVIEW(C, M)            ((M) && (C)->mon == (M) && ((C)->tags & (M)->tagset[(M)->seltags]))
+#define VISIBLEON(C, M)         (ONVIEW(C, M) && !(C)->minimized)
 #define LENGTH(X)               (sizeof X / sizeof X[0])
 #define END(A)                  ((A) + LENGTH(A))
 #define TAGMASK                 ((1u << TAGCOUNT) - 1)
@@ -177,6 +180,15 @@ typedef struct {
 	int ga_bwp;
 	uint64_t ga_start;
 	struct wlr_box vis, ga_from;
+	/* minimise (winctl.h): hidden, unfocusable, left out of layout */
+	int minimized;
+	uint64_t min_seq; /* order of minimising, newest restored first */
+	struct wl_listener minimize;
+	/* window controls pill (winctl.h), created on first hover */
+	struct wlr_scene_buffer *ctl;
+	double ctl_a, ctl_a0; /* opacity now, at the start of the fade */
+	int ctl_on, ctl_fading, ctl_variant;
+	uint64_t ctl_ms;
 } Client;
 
 typedef struct {
@@ -429,6 +441,15 @@ static void keypress(struct wl_listener *listener, void *data);
 static void keypressmod(struct wl_listener *listener, void *data);
 static int keyrepeat(void *data);
 static void killclient(const Arg *arg);
+static void minimizeclient(const Arg *arg);
+static void restoreminimized(const Arg *arg);
+static void minimizenotify(struct wl_listener *listener, void *data);
+static int winctl_press(uint32_t button, uint32_t mods);
+static void winctl_restore(Client *c);
+static void winctl_minimize(Client *c);
+static void winctl_cleanup(void);
+static void winctl_reveal(Client *c);
+static int winctl_grab;
 static void locksession(struct wl_listener *listener, void *data);
 static void mapnotify(struct wl_listener *listener, void *data);
 static void maximizenotify(struct wl_listener *listener, void *data);
@@ -710,6 +731,12 @@ typedef struct {
 	uint8_t alpha;     /* alpha applied to the loaded colour */
 } LiveColor;
 
+/* Window controls pill colours (winctl.h); a config may bind them to the
+ * live palette (background, foreground, urgent). */
+static float wincontrols_bg[4]    = { 0.12f, 0.12f, 0.14f, 1.0f };
+static float wincontrols_fg[4]    = { 0.88f, 0.88f, 0.88f, 1.0f };
+static float wincontrols_close[4] = { 0.88f, 0.42f, 0.46f, 1.0f };
+
 #include "config.h"
 
 #if SPAWNREGION_STYLE == 2
@@ -767,6 +794,38 @@ static struct wlr_scene_rect *spawnregion_border[8] = {NULL, NULL, NULL, NULL, N
 #endif
 #ifndef animatekeymove
 #define animatekeymove animatemove
+#endif
+
+/* Minimise: the window shrinks and fades into the top centre of its monitor
+ * (where the bar/notch is); restoring plays it backwards, decelerating. */
+#ifndef minimizeduration
+#define minimizeduration 0.2  /* 0 = no animation */
+#endif
+#ifndef minimizebezier
+#define minimizebezier ".3,0,.8,.15"
+#endif
+#ifndef restorebezier
+#define restorebezier ".05,.7,.1,1"
+#endif
+#ifndef minimizescale
+#define minimizescale 0.2
+#endif
+
+/* Window controls (winctl.h): a pill of three round buttons (minimise,
+ * maximise, close) that fades in at the top-right corner of a window while
+ * the pointer is near its top edge. Only for windows lilith decorates
+ * (server-side decorations, X11); client-decorated windows keep their own. */
+#ifndef wincontrols
+#define wincontrols 1
+#endif
+#ifndef wincontrols_zone
+#define wincontrols_zone 44  /* px from the top edge that reveal the pill */
+#endif
+#ifndef wincontrols_fadein
+#define wincontrols_fadein 0.12
+#endif
+#ifndef wincontrols_fadeout
+#define wincontrols_fadeout 0.2
 #endif
 
 #include "client.h"
@@ -1064,12 +1123,16 @@ buttonpress(struct wl_listener *listener, void *data)
 			return;
 		}
 
+		keyboard = wlr_seat_get_keyboard(seat);
+		mods = keyboard ? wlr_keyboard_get_modifiers(keyboard) : 0;
+
+		/* window controls pill (winctl.h) */
+		if (winctl_press(event->button, mods))
+			return;
+
 		xytonode(cursor->x, cursor->y, NULL, &c, NULL, NULL, NULL);
 		if (click == ClkClient && (!client_is_unmanaged(c) || client_wants_focus(c)))
 			focusclient(c, 1);
-
-		keyboard = wlr_seat_get_keyboard(seat);
-		mods = keyboard ? wlr_keyboard_get_modifiers(keyboard) : 0;
 		for (b = buttons; b < END(buttons); b++) {
 			if (CLEANMASK(mods) == CLEANMASK(b->mod) &&
 					event->button == b->button && click == b->click && b->func) {
@@ -1079,6 +1142,12 @@ buttonpress(struct wl_listener *listener, void *data)
 		}
 		break;
 	case WL_POINTER_BUTTON_STATE_RELEASED:
+		if (winctl_grab) {
+			/* the press went to a window control */
+			winctl_grab = 0;
+			cursor_mode = CurNormal;
+			return;
+		}
 		if (!locked && cursor_mode != CurNormal && cursor_mode != CurPressed) {
 			if (canvas_panning) {
 				canvas_panning = 0;
@@ -1142,6 +1211,7 @@ cleanup(void)
 {
 	cleanuplisteners();
 	bar_cleanup();
+	winctl_cleanup();
 	ipc_cleanup();
 #ifdef XWAYLAND
 	wlr_xwayland_destroy(xwayland);
@@ -1331,7 +1401,8 @@ commitnotify(struct wl_listener *listener, void *data)
 
 		wlr_xdg_toplevel_set_wm_capabilities(c->surface.xdg->toplevel,
 				WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN
-				| WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE);
+				| WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE
+				| WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE);
 		if (c->decoration)
 			requestdecorationmode(&c->set_decoration_mode, c->decoration);
 		wlr_xdg_toplevel_set_size(c->surface.xdg->toplevel, 0, 0);
@@ -1646,6 +1717,7 @@ createnotify(struct wl_listener *listener, void *data)
 	LISTEN(&toplevel->events.destroy, &c->destroy, destroynotify);
 	LISTEN(&toplevel->events.request_fullscreen, &c->fullscreen, fullscreennotify);
 	LISTEN(&toplevel->events.request_maximize, &c->maximize, maximizenotify);
+	LISTEN(&toplevel->events.request_minimize, &c->minimize, minimizenotify);
 	LISTEN(&toplevel->events.set_title, &c->set_title, updatetitle);
 }
 
@@ -1906,6 +1978,7 @@ destroynotify(struct wl_listener *listener, void *data)
 		wl_list_remove(&c->dissociate.link);
 		wl_list_remove(&c->set_hints.link);
 		wl_list_remove(&c->maximize.link);
+		wl_list_remove(&c->minimize.link);
 	} else
 #endif
 	{
@@ -1913,6 +1986,7 @@ destroynotify(struct wl_listener *listener, void *data)
 		wl_list_remove(&c->map.link);
 		wl_list_remove(&c->unmap.link);
 		wl_list_remove(&c->maximize.link);
+		wl_list_remove(&c->minimize.link);
 	}
 	free(c);
 }
@@ -1976,6 +2050,11 @@ focusclient(Client *c, int lift)
 
 	if (locked)
 		return;
+
+	if (c && c->minimized) {
+		winctl_restore(c); /* clears minimized, then focuses c */
+		return;
+	}
 
 	if (c && lift)
 		wlr_scene_node_raise_to_top(&c->scene->node);
@@ -2600,8 +2679,9 @@ typedef struct {
 	int x, y, w, h;
 	uint64_t start_ms;
 	int slide, dir;
-	int dx;
-	double dur, dist, endalpha;
+	int dx, dy;
+	int mx, my; /* drift of the centre over the animation (minimise) */
+	double dur, dist, endalpha, k1;
 	const char *bezier;
 	int open;
 	Client *client;
@@ -2814,7 +2894,7 @@ closeanim_apply(CloseAnim *a, double k, double alpha)
 		if (!p) {
 			wlr_scene_node_set_position(cn->node,
 				a->x + a->dx + (int)llround((double)a->w * (zr - k) / 2.0),
-				a->y + (int)llround((double)a->h * (zr - k) / 2.0));
+				a->y + a->dy + (int)llround((double)a->h * (zr - k) / 2.0));
 			continue;
 		}
 		wlr_scene_node_set_position(cn->node, cn->sx - p->sx, cn->sy - p->sy);
@@ -2891,7 +2971,8 @@ closeanim_zoom_sync(CloseAnim *a, Monitor *m)
 	}
 }
 
-static void
+/* slide: 0 = close, 1 = tag slide/fade, 2 = tag close, 3 = minimise */
+static CloseAnim *
 closeanim_spawn(Client *c, int slide, int dir)
 {
 	Monitor *m = c->mon;
@@ -2900,16 +2981,17 @@ closeanim_spawn(Client *c, int slide, int dir)
 
 	if (slide == 1 ? (!animatetag || tagduration <= 0.0)
 	    : slide == 2 ? (!animatetag || closeduration <= 0.0)
+	    : slide == 3 ? minimizeduration <= 0.0
 	    : (!animateclose || closeduration <= 0.0))
-		return;
+		return NULL;
 	if (!m || m->asleep || client_is_unmanaged(c) || c->isfullscreen
 			|| !c->scene || !c->scene->node.parent
 			|| !c->scene->node.enabled || !VISIBLEON(c, m))
-		return;
+		return NULL;
 
 	a = calloc(1, sizeof(*a));
 	if (!a)
-		return;
+		return NULL;
 
 	s = m->zoom_scale;
 	a->mon = m;
@@ -2930,10 +3012,16 @@ closeanim_spawn(Client *c, int slide, int dir)
 			a->endalpha = tagfadeout;
 			a->dist = (double)m->m.width * tagslide;
 		}
+	} else if (slide == 3) {
+		a->dur = minimizeduration;
+		a->bezier = minimizebezier;
+		a->endalpha = 0.0;
+		a->k1 = minimizescale;
 	} else {
 		a->dur = closeduration;
 		a->bezier = closebezier;
 		a->endalpha = closealpha;
+		a->k1 = closescale;
 	}
 
 	if (fabs(m->zoom_scale - 1.0) >= 1e-9)
@@ -2946,7 +3034,7 @@ closeanim_spawn(Client *c, int slide, int dir)
 			wlr_scene_node_destroy(a->nodes[0].node);
 		free(a->nodes);
 		free(a);
-		return;
+		return NULL;
 	}
 
 	a->tree = wlr_scene_tree_from_node(a->nodes[0].node);
@@ -2960,6 +3048,7 @@ closeanim_spawn(Client *c, int slide, int dir)
 	a->start_ms = lilith_monotonic_ms();
 	wl_list_insert(&closeanims, &a->link);
 	wlr_output_schedule_frame(m->wlr_output);
+	return a;
 }
 
 void
@@ -3010,6 +3099,8 @@ closeanim_step(Monitor *m)
 				alpha = 1.0;
 			a->x = oc->scene->node.x;
 			a->y = oc->scene->node.y;
+			a->dx = (int)llround(a->mx * (1.0 - e));
+			a->dy = (int)llround(a->my * (1.0 - e));
 			closeanim_zoom_sync(a, m);
 			wlr_scene_node_set_enabled(&a->tree->node, VISIBLEON(oc, m));
 			closeanim_apply(a, k, alpha);
@@ -3034,9 +3125,11 @@ closeanim_step(Monitor *m)
 			else
 				closeanim_apply(a, 1.0, alpha);
 		} else {
-			k = 1.0 + (closescale - 1.0) * e;
+			k = 1.0 + (a->k1 - 1.0) * e;
 			if (k < 0.01)
 				k = 0.01;
+			a->dx = (int)llround(a->mx * e);
+			a->dy = (int)llround(a->my * e);
 			closeanim_apply(a, k, alpha);
 		}
 		busy = 1;
@@ -3117,23 +3210,26 @@ openanim_reveal(Client *c)
 				VISIBLEON(c, c->mon) && c != waiting_geo_client);
 }
 
-static void
-openanim_spawn(Client *c)
+/* Grow c in from k0 times its size and opacity a0 over dur seconds, its
+ * centre drifting in from (mx, my) px away (restore from minimised). */
+static CloseAnim *
+openanim_spawn_ex(Client *c, double dur, const char *bez, double k0, double a0,
+		int mx, int my)
 {
 	Monitor *m = c ? c->mon : NULL;
 	CloseAnim *a;
 	double k, alpha;
 
-	if (!animateopen || openduration <= 0.0)
-		return;
+	if (dur <= 0.0)
+		return NULL;
 	if (!m || m->asleep || c->opening || client_is_unmanaged(c) || c->isfullscreen
 			|| !client_surface(c)->mapped || !c->scene || !c->scene->node.parent
 			|| !c->scene->node.enabled || !VISIBLEON(c, m))
-		return;
+		return NULL;
 
 	a = calloc(1, sizeof(*a));
 	if (!a)
-		return;
+		return NULL;
 
 	a->mon = m;
 	a->x = c->scene->node.x;
@@ -3142,10 +3238,12 @@ openanim_spawn(Client *c)
 	a->h = MAX(1, (int)llround((double)c->geom.height * m->zoom_scale));
 	a->open = 1;
 	a->client = c;
-	a->dur = openduration;
-	a->bezier = openbezier;
-	a->k0 = openscale;
-	a->a0 = openalpha;
+	a->dur = dur;
+	a->bezier = bez;
+	a->k0 = k0;
+	a->a0 = a0;
+	a->mx = a->dx = mx;
+	a->my = a->dy = my;
 	closeanim_zoom_init(a, m);
 
 	/* Copy the window stretched to its box: a window placed with a spawn
@@ -3159,7 +3257,7 @@ openanim_spawn(Client *c)
 		free(a->nodes);
 		free(a);
 		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
-		return;
+		return NULL;
 	}
 	wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
 
@@ -3179,6 +3277,14 @@ openanim_spawn(Client *c)
 	c->open_tree = a->tree;
 	wlr_scene_node_set_enabled(&c->scene->node, 0);
 	wlr_output_schedule_frame(m->wlr_output);
+	return a;
+}
+
+static void
+openanim_spawn(Client *c)
+{
+	if (animateopen)
+		openanim_spawn_ex(c, openduration, openbezier, openscale, openalpha, 0, 0);
 }
 
 void
@@ -3208,6 +3314,8 @@ tagopen_start(Monitor *m)
 			openanim_spawn(c);
 	}
 }
+
+#include "winctl.h"
 
 void
 mapnotify(struct wl_listener *listener, void *data)
@@ -3443,7 +3551,7 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
 			selmon->canvas[tagidx].cy += pdy;
 			inertia_sample(selmon->canvas[tagidx].cx, selmon->canvas[tagidx].cy);
 			wl_list_for_each(pc, &clients, link) {
-				if (!VISIBLEON(pc, selmon))
+				if (!ONVIEW(pc, selmon))
 					continue;
 				pc->geom.x += pdx;
 				pc->geom.y += pdy;
@@ -3491,6 +3599,15 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
 	/* Find what is under the cursor only now that it has moved, so hover
 	 * and sloppy focus follow this event instead of the previous one. */
 	xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy);
+
+	/* window controls: show the pill near a window's top edge; over it,
+	 * the window itself gets no pointer events */
+	if (winctl_motion(l ? NULL : c, cursor->x, cursor->y)
+			&& (cursor_mode != CurPressed || winctl_grab)) {
+		wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
+		pointerfocus(c, NULL, 0, 0, time);
+		return;
+	}
 
 	if (cursor_mode == CurPressed && !seat->drag
 			&& surface != seat->pointer_state.focused_surface
@@ -3749,6 +3866,7 @@ rendermon(struct wl_listener *listener, void *data)
 
 	closeanim_step(m);
 	geoanim_step(m);
+	winctl_step(m);
 
 	tagslide_step(m);
 
@@ -4086,6 +4204,7 @@ livecolors_load(void)
 			client_set_border_color(c, unfocused_inner_border_color, unfocused_outer_border_color);
 	}
 	bar_draw_all();
+	winctl_recolor();
 }
 
 static int
@@ -5080,6 +5199,8 @@ unmapnotify(struct wl_listener *listener, void *data)
 	if (c == waiting_geo_client)
 		waiting_geo_client = NULL;
 
+	winctl_unmap(c);
+	c->minimized = 0;
 	wlr_scene_node_destroy(&c->scene->node);
 	c->shadow = NULL;
 	printstatus();
@@ -5236,7 +5357,7 @@ view(const Arg *arg)
 #endif
 		restore_canvas_positions(selmon);
 		wl_list_for_each(_c, &clients, link)
-			if (VISIBLEON(_c, selmon))
+			if (ONVIEW(_c, selmon))
 				_c->isfloating = 1;
 	}
 
@@ -5429,6 +5550,7 @@ createnotifyx11(struct wl_listener *listener, void *data)
 	LISTEN(&xsurface->events.request_configure, &c->configure, configurex11);
 	LISTEN(&xsurface->events.request_fullscreen, &c->fullscreen, fullscreennotify);
 	LISTEN(&xsurface->events.request_maximize, &c->maximize, maximizenotify);
+	LISTEN(&xsurface->events.request_minimize, &c->minimize, minimizenotify);
 	LISTEN(&xsurface->events.set_hints, &c->set_hints, sethints);
 	LISTEN(&xsurface->events.set_title, &c->set_title, updatetitle);
 }
@@ -5543,7 +5665,7 @@ movecanvas(const Arg *arg)
 	selmon->canvas[tagidx].cy -= dy;
 
 	wl_list_for_each(c, &clients, link) {
-		if (!VISIBLEON(c, selmon))
+		if (!ONVIEW(c, selmon))
 			continue;
 		c->geom.x -= dx;
 		c->geom.y -= dy;
@@ -5640,7 +5762,7 @@ save_canvas_positions(Monitor *m)
 	m->canvas[tagidx].saved_cy = m->canvas[tagidx].cy;
 
 	wl_list_for_each(c, &clients, link) {
-		if (!VISIBLEON(c, m))
+		if (!ONVIEW(c, m))
 			continue;
 		c->saved_cx = c->geom.x + m->canvas[tagidx].cx;
 		c->saved_cy = c->geom.y + m->canvas[tagidx].cy;
@@ -5662,7 +5784,7 @@ restore_canvas_positions(Monitor *m)
 	wl_list_for_each(c, &clients, link) {
 		int tx, ty;
 
-		if (!VISIBLEON(c, m) || !c->was_on_canvas)
+		if (!ONVIEW(c, m) || !c->was_on_canvas)
 			continue;
 		c->isfloating = 1;
 
@@ -5745,7 +5867,7 @@ canvas_glide(Monitor *m, int dx, int dy, double dur, const char *bez)
 	int tagidx = getcurrenttag(m);
 
 	wl_list_for_each(tmp, &clients, link) {
-		if (!VISIBLEON(tmp, m))
+		if (!ONVIEW(tmp, m))
 			continue;
 		tmp->geom.x += dx;
 		tmp->geom.y += dy;
@@ -5995,7 +6117,7 @@ canvas_inertia_step(Monitor *m)
 
 	if (mx || my) {
 		wl_list_for_each(c, &clients, link) {
-			if (!VISIBLEON(c, m))
+			if (!ONVIEW(c, m))
 				continue;
 			c->geom.x += mx;
 			c->geom.y += my;
@@ -6660,6 +6782,7 @@ zoom_update_scene_client(Client *c)
 		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
 
 	fx_client_update(c, gw, gh, ob_s, ib_s, c->isfullscreen ? 1.0 : s);
+	winctl_place(c);
 }
 
 void
