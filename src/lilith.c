@@ -255,6 +255,10 @@ struct Monitor {
 	double zoom_start_scale;
 	double zoom_start_pan_x, zoom_start_pan_y;
 	int zoom_popups_dirty;
+	/* zoomfit toggle: view to return to on the next zoomfit */
+	int fit_active, fit_tag;
+	double fit_scale, fit_prev_scale, fit_prev_pan_x, fit_prev_pan_y;
+	int fit_dx, fit_dy, fit_cx, fit_cy;
 	double zoom_client_scale; /* zoom factor clients were last asked to render at */
 	double zoom_settle_pending; /* zoom factor the settle timer was armed for, 0 = idle */
 	struct wl_event_source *zoom_settle;
@@ -6426,16 +6430,70 @@ zoom(const Arg *arg)
 #define ZOOMFIT_MARGIN 0.92
 #endif
 
+/* Animate (or jump) m's zoom to scale s, keeping world point (lx, ly) at the
+ * centre of the monitor. */
+static void
+zoom_to(Monitor *m, double s, double lx, double ly)
+{
+	double fx = m->w.x + m->w.width  / 2.0;
+	double fy = m->w.y + m->w.height / 2.0;
+
+	m->zoom_anchor_fx = fx;
+	m->zoom_anchor_fy = fy;
+	m->zoom_anchor_lx = lx;
+	m->zoom_anchor_ly = ly;
+	m->zoom_target    = s;
+	m->zoom_popups_dirty = 1;
+
+	if (!animatezoom) {
+		m->zoom_scale = s;
+		m->zoom_pan_x = fx - lx * s;
+		m->zoom_pan_y = fy - ly * s;
+		m->zoom_anim_t = 1.0;
+		zoom_apply(m);
+	} else {
+		m->zoom_start_scale = m->zoom_scale;
+		m->zoom_start_pan_x = m->zoom_pan_x;
+		m->zoom_start_pan_y = m->zoom_pan_y;
+		m->zoom_anim_t = 0.0;
+		wlr_output_schedule_frame(m->wlr_output);
+	}
+}
+
+/* Zoom out so every window of the current tag fits on the monitor. Pressed
+ * again while that overview is still showing (same tag, zoom untouched), it
+ * returns to the zoom from before; the canvas position is restored too unless
+ * the canvas was moved in between (e.g. a focus glide picked a window). */
 void
 zoomfit(const Arg *arg)
 {
 	Client *c;
 	Monitor *m = selmon;
-	int have = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0, dx, dy;
-	double old_s, bw, bh, new_s, fx, fy, lx, ly;
+	int have = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0, dx, dy, tagidx;
+	double old_s, bw, bh, new_s, fx, fy, lx, ly, end_px, end_py;
 
 	if (!m)
 		return;
+
+	tagidx = getcurrenttag(m);
+	fx = m->w.x + m->w.width  / 2.0;
+	fy = m->w.y + m->w.height / 2.0;
+
+	if (m->fit_active && m->fit_tag == tagidx
+			&& fabs(m->zoom_target - m->fit_scale) < 1e-6) {
+		m->fit_active = 0;
+		if (m->canvas[tagidx].cx == m->fit_cx && m->canvas[tagidx].cy == m->fit_cy) {
+			if (m->fit_dx || m->fit_dy)
+				canvas_shift(m, -m->fit_dx, -m->fit_dy, animatecanvas);
+			lx = (fx - m->fit_prev_pan_x) / m->fit_prev_scale;
+			ly = (fy - m->fit_prev_pan_y) / m->fit_prev_scale;
+		} else {
+			lx = m->zoom_anchor_lx;
+			ly = m->zoom_anchor_ly;
+		}
+		zoom_to(m, m->fit_prev_scale, lx, ly);
+		return;
+	}
 
 	wl_list_for_each(c, &clients, link) {
 		if (!VISIBLEON(c, m) || c->isfullscreen)
@@ -6467,12 +6525,21 @@ zoomfit(const Arg *arg)
 	if (new_s > ZOOMMAX)
 		new_s = ZOOMMAX;
 
+	/* The view the overview returns to: the end state of any zoom
+	 * animation still running, otherwise the current one. */
 	old_s = m->zoom_scale;
 	if (fabs(old_s) < 1e-9)
 		old_s = 1.0;
-
-	fx = m->w.x + m->w.width  / 2.0;
-	fy = m->w.y + m->w.height / 2.0;
+	end_px = m->zoom_pan_x;
+	end_py = m->zoom_pan_y;
+	m->fit_prev_scale = old_s;
+	if (m->zoom_anim_t < 1.0 && m->zoom_target > 1e-9) {
+		m->fit_prev_scale = m->zoom_target;
+		end_px = m->zoom_anchor_fx - m->zoom_anchor_lx * m->zoom_target;
+		end_py = m->zoom_anchor_fy - m->zoom_anchor_ly * m->zoom_target;
+	}
+	m->fit_prev_pan_x = end_px;
+	m->fit_prev_pan_y = end_py;
 
 	lx = (fx - m->zoom_pan_x) / old_s;
 	ly = (fy - m->zoom_pan_y) / old_s;
@@ -6482,27 +6549,15 @@ zoomfit(const Arg *arg)
 	if (dx != 0 || dy != 0)
 		canvas_shift(m, dx, dy, animatecanvas);
 
-	m->zoom_anchor_fx = fx;
-	m->zoom_anchor_fy = fy;
-	m->zoom_anchor_lx = lx;
-	m->zoom_anchor_ly = ly;
-	m->zoom_target    = new_s;
+	m->fit_active = 1;
+	m->fit_tag = tagidx;
+	m->fit_scale = new_s;
+	m->fit_dx = dx;
+	m->fit_dy = dy;
+	m->fit_cx = m->canvas[tagidx].cx;
+	m->fit_cy = m->canvas[tagidx].cy;
 
-	if (!animatezoom) {
-		m->zoom_scale = new_s;
-		m->zoom_pan_x = fx - lx * new_s;
-		m->zoom_pan_y = fy - ly * new_s;
-		m->zoom_anim_t = 1.0;
-		m->zoom_popups_dirty = 1;
-		zoom_apply(m);
-	} else {
-		m->zoom_start_scale = old_s;
-		m->zoom_start_pan_x = m->zoom_pan_x;
-		m->zoom_start_pan_y = m->zoom_pan_y;
-		m->zoom_anim_t = 0.0;
-		m->zoom_popups_dirty = 1;
-		wlr_output_schedule_frame(m->wlr_output);
-	}
+	zoom_to(m, new_s, lx, ly);
 }
 
 void
