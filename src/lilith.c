@@ -5927,6 +5927,29 @@ zoom_native_size(Client *c, struct wlr_surface *surf, int *w, int *h)
 	return 1;
 }
 
+/* Size wlr_scene gives buf at zoom 1: the surface's logical size, cropped
+ * like its source box (the subsurface tree's clip). */
+static void
+zoom_surface_size(struct wlr_scene_buffer *buf, struct wlr_surface *surf, int *w, int *h)
+{
+	struct wlr_fbox src = buf->src_box, full;
+	double sw, sh, fw, fh;
+
+	*w = surf->current.width;
+	*h = surf->current.height;
+	wlr_surface_get_buffer_source_box(surf, &full);
+	if (wlr_fbox_empty(&src) || wlr_fbox_empty(&full))
+		return;
+	sw = src.width; sh = src.height;
+	fw = full.width; fh = full.height;
+	if (surf->current.transform & WL_OUTPUT_TRANSFORM_90) {
+		double t = sw; sw = sh; sh = t;
+		t = fw; fw = fh; fh = t;
+	}
+	*w = (int)llround(*w * sw / fw);
+	*h = (int)llround(*h * sh / fh);
+}
+
 void
 zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 {
@@ -5934,75 +5957,54 @@ zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 	Monitor *m;
 	struct wlr_scene_surface *ss;
 	struct wlr_surface *surf;
+	struct wlr_subsurface *sub;
 	double s;
-	int lw, lh;
+	int w, h, bw;
 
 	(void)sx; (void)sy;
 
-	if (!c || !(m = c->mon) || !buf->buffer)
+	if (!c || !(m = c->mon) || !(ss = wlr_scene_surface_try_from_buffer(buf)))
 		return;
+	surf = ss->surface;
+	s = c->isfullscreen ? 1.0 : m->zoom_scale;
 
 	wlr_scene_buffer_set_filter_mode(buf,
 			zoomnearest ? WLR_SCALE_FILTER_NEAREST : WLR_SCALE_FILTER_BILINEAR);
 
-	if (c->isfullscreen) {
-		wlr_scene_buffer_set_dest_size(buf, 0, 0);
-		return;
-	}
+	/* keep subsurfaces at the same place relative to their parent */
+	if ((sub = wlr_subsurface_try_from_wlr_surface(surf)) && buf->node.parent)
+		wlr_scene_node_set_position(&buf->node.parent->node,
+				(int)llround(sub->current.x * s), (int)llround(sub->current.y * s));
 
-	s = m->zoom_scale;
+	if (!buf->buffer)
+		return;
+
 	if (fabs(s - 1.0) < 1e-9) {
-		wlr_scene_buffer_set_dest_size(buf, 0, 0);
+		zoom_surface_size(buf, surf, &w, &h);
+		wlr_scene_buffer_set_dest_size(buf, w, h);
 		return;
 	}
 
-	ss = wlr_scene_surface_try_from_buffer(buf);
-	if (ss && wlr_surface_get_root_surface(ss->surface) == client_surface(c)
-			&& !client_is_x11(c)) {
-		zoom_buf_hook(buf);
+	if (surf == client_surface(c)) {
+		if (!client_is_x11(c))
+			zoom_buf_hook(buf);
 		/* rendered for this zoom already: show it 1:1, no resampling */
-		if (zoom_native_size(c, ss->surface, &lw, &lh)) {
-			wlr_scene_buffer_set_dest_size(buf, lw, lh);
+		if (zoom_native_size(c, surf, &w, &h)) {
+			wlr_scene_buffer_set_dest_size(buf, w, h);
 			return;
 		}
-	}
-	if (ss && (surf = ss->surface)) {
-		if (surf->current.viewport.has_dst) {
-			lw = surf->current.viewport.dst_width;
-			lh = surf->current.viewport.dst_height;
-		} else {
-			lw = surf->current.width;
-			lh = surf->current.height;
-		}
-		if (lw <= 0 || lh <= 0) {
-			lw = buf->buffer->width;
-			lh = buf->buffer->height;
-		}
+		/* exactly fill the zoomed frame inside the borders */
+		bw = (int)llround((double)c->bw * s);
+		w = MAX(1, (int)llround((double)c->geom.width * s) - 2 * bw);
+		h = MAX(1, (int)llround((double)c->geom.height * s) - 2 * bw);
 	} else {
-		lw = buf->buffer->width;
-		lh = buf->buffer->height;
+		if (wlr_surface_get_root_surface(surf) == client_surface(c) && !client_is_x11(c))
+			zoom_buf_hook(buf);
+		zoom_surface_size(buf, surf, &w, &h);
+		w = MAX(1, (int)llround(w * s));
+		h = MAX(1, (int)llround(h * s));
 	}
-
-	{
-		int _bw     = (int)llround((double)c->bw * s);
-		int gw      = (int)llround((double)c->geom.width  * s);
-		int gh      = (int)llround((double)c->geom.height * s);
-		int inner_w = MAX(1, gw - 2 * _bw);
-		int inner_h = MAX(1, gh - 2 * _bw);
-
-		if (ss && ss->surface == client_surface(c)) {
-			wlr_scene_buffer_set_dest_size(buf, inner_w, inner_h);
-			return;
-		}
-
-		{
-			double cw = (double)MAX(1, c->geom.width  - 2 * c->bw);
-			double ch = (double)MAX(1, c->geom.height - 2 * c->bw);
-			wlr_scene_buffer_set_dest_size(buf,
-				MAX(1, (int)llround((double)lw * (double)inner_w / cw)),
-				MAX(1, (int)llround((double)lh * (double)inner_h / ch)));
-		}
-	}
+	wlr_scene_buffer_set_dest_size(buf, w, h);
 }
 
 void
@@ -6040,6 +6042,7 @@ zoom_update_scene_client(Client *c)
 		wlr_scene_node_set_position(&c->outer_border[2]->node, 0, ob);
 		wlr_scene_rect_set_size(c->outer_border[3], MAX(1, ob), MAX(1, h - 2*ob));
 		wlr_scene_node_set_position(&c->outer_border[3]->node, MAX(0, w - ob), ob);
+		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
 		return;
 	}
 
@@ -6078,8 +6081,9 @@ zoom_update_scene_client(Client *c)
 	wlr_scene_rect_set_size(c->outer_border[3], ob_s, MAX(1, gh - 2*ob_s));
 	wlr_scene_node_set_position(&c->outer_border[3]->node, MAX(0, gw - ob_s), ob_s);
 
-	if (fabs(s - 1.0) >= 1e-9)
-		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
+	/* also at zoom 1, to undo the zoomed sizes right away rather than
+	 * on the client's next commit */
+	wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
 }
 
 void
