@@ -32,6 +32,12 @@
 #define canvasduration 0.7  /* length of the canvas pan animation */
 #define canvasbezier ".28,.67,.28,1.04"  /* easing curve of the canvas pan animation */
 
+/* --- Focus glide: focusdir / focusstackcenter pan the canvas so the newly
+ *     focused window ends up centred (other windows slide off the edges) --- */
+#define focusglide 1  /* 1 = animate, 0 = jump */
+#define focusglideduration 0.35  /* length of the glide */
+#define focusglidebezier ".22,.8,.24,1"  /* easing curve of the glide (ease-out) */
+
 /* --- Window close animation: the window shrinks and fades out --- */
 #define animateclose   1  /* 1 = enabled, 0 = windows vanish instantly */
 #define closeduration  0.4  /* animation length */
