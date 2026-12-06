@@ -7033,8 +7033,13 @@ spawnregion_finish(void)
 coords_done:
 
 	if (w < 10 || h < 10) {
-		if (waiting_geo_client)
-			spawnregion_reveal(NULL);
+		/* a click: open the window at its own size, centred on it */
+		if (waiting_geo_client) {
+			struct wlr_box geo = waiting_geo_client->geom;
+			geo.x = x - geo.width / 2;
+			geo.y = y - geo.height / 2;
+			spawnregion_reveal(&geo);
+		}
 		return;
 	}
 
