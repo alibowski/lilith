@@ -54,3 +54,18 @@ static const float spawnregion_outer_border_color[]  = COLOR(0x005577ff);  /* ou
 
 /* Background color (RGBA floats) behind fullscreen windows. */
 static const float fullscreen_bg[]         = {0.0f, 0.0f, 0.0f, 1.0f};
+
+/* --- Effects (scenefx, see src/fx.h; all optional) --- */
+#define windowradius 0  /* window corner radius in px, scales with zoom; 0 = square */
+#define windowshadow 0  /* 1 = soft drop shadow under windows */
+#define windowshadow_blur 20  /* shadow softness (gaussian sigma) in px */
+#define windowshadow_color 0x00000060  /* 0xRRGGBBAA */
+#define windowshadow_offset_x 0
+#define windowshadow_offset_y 6
+#define blur 0  /* 1 = frosted glass behind translucent windows and the layer surfaces below */
+#define blur_windows 1  /* with blur: also behind translucent windows */
+#define blur_passes 3  /* blur strength: each pass doubles the reach */
+#define blur_radius 5
+#define blur_optimized 1  /* 1 = blur only the wallpaper, cached until it moves (cheap); 0 = blur whatever is behind, every frame */
+/* layer-shell namespaces to frost, NULL-terminated; "prefix*" matches a prefix */
+#define blur_layer_namespaces { NULL }

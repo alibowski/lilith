@@ -329,6 +329,7 @@ wp_fade_finish(void)
 		m->wp_old = NULL;
 		if (m->wp_img)
 			wlr_scene_buffer_set_opacity(m->wp_img, 1.0f);
+		fx_wallpaper_changed(m);
 	}
 	if (wp_old_image) {
 		wlr_buffer_drop(wp_old_image);
@@ -397,6 +398,7 @@ wallpaper_fade_step(Monitor *m)
 	}
 	wlr_scene_buffer_set_opacity(m->wp_img,
 			(float)bezier_ease(wallpaper_fadebezier, MAX(0.0, t)));
+	fx_wallpaper_changed(m);
 	wlr_output_schedule_frame(m->wlr_output);
 }
 
@@ -586,6 +588,7 @@ wallpaper_update(Monitor *m)
 	m->wp_tx = tx;
 	m->wp_ty = ty;
 	m->wp_box = *mb;
+	fx_wallpaper_changed(m);
 
 	wlr_scene_node_set_position(&m->wp_bg->node, mb->x, mb->y);
 	wlr_scene_rect_set_size(m->wp_bg, mb->width, mb->height);
