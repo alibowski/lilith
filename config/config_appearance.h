@@ -12,7 +12,9 @@ static const float wallpaper_bgcolor[] = COLOR(0x222222ff);  /* fill color shown
 static const int wallpaper_fit = 0;  /* mode 0 only: 0 = cover (fill and crop), 1 = contain (fit inside), other = stretch */
 static const double wallpaper_zoom_strength = 1.0;  /* mode 1 only: exponent applied to the zoom factor; 1.0 = zooms with the windows, 0 = never zooms */
 static const double wallpaper_pan_factor = 0.3;  /* mode 1 only: share of the canvas pan applied to the wallpaper; 1.0 = moves with windows, 0 = fixed, in between = parallax */
-static const int wallpaper_edge = 1;  /* mode 1 only: 1 = never show the background color at the edges (image always covers the monitor) */
+static const int wallpaper_edge = 1;  /* mode 1 only: 1 = never show the background color at the edges (image always covers the monitor), 2 = same, but the parallax eases into the edge instead of stopping dead */
+#define wallpaper_overscan 0.0  /* mode 1 only: >0 = at zoom 1 the image covers the monitor times this factor (room for parallax) and is downscaled to that size when loaded; 0 = image shown at its native pixel size */
+#define wallpaper_fade 0.6  /* crossfade length (s) when the wallpaper changes at runtime ("wallpaper /path" line in the live colours file) */
 
 /* --- Window borders: each window has an inner and an outer border --- */
 

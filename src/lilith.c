@@ -251,11 +251,13 @@ struct Monitor {
 	double pan_from_x, pan_from_y;
 	uint64_t pan_start_ms;
 	int pan_anim;
+	double pan_dur;
+	const char *pan_bez;
 	double tag_off_x, tag_from_x;
 	uint64_t tag_start_ms;
 	int tag_anim;
 	struct wlr_scene_rect *wp_bg;
-	struct wlr_scene_buffer *wp_img;
+	struct wlr_scene_buffer *wp_img, *wp_old;
 	int wp_valid, wp_warned;
 	double wp_zoom, wp_scale, wp_tx, wp_ty;
 	struct wlr_box wp_box;
@@ -478,6 +480,9 @@ static void zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, voi
 static void zoom_frame(Monitor *m);
 static double bezier_ease(const char *spec, double t);
 static void canvas_shift(Monitor *m, int dx, int dy, int animate);
+static void canvas_glide(Monitor *m, int dx, int dy, double dur, const char *bez);
+static void glidetoclient(Monitor *m, Client *c);
+static uint64_t lilith_monotonic_ms(void);
 static void pan_anim_cancel(Monitor *m);
 static void pan_anim_step(Monitor *m);
 static void closeanim_start(Client *c);
@@ -680,6 +685,18 @@ static struct wlr_scene_rect *spawnregion_border[8] = {NULL, NULL, NULL, NULL, N
 
 #ifndef zoomnearest
 #define zoomnearest 1
+#endif
+
+/* Focus glide (focusdir, focusstackcenter): the canvas pans so the newly
+ * focused window ends up centred. Falls back to the canvas pan settings. */
+#ifndef focusglide
+#define focusglide animatecanvas
+#endif
+#ifndef focusglideduration
+#define focusglideduration canvasduration
+#endif
+#ifndef focusglidebezier
+#define focusglidebezier canvasbezier
 #endif
 
 #include "client.h"
@@ -1940,51 +1957,37 @@ focusstack(const Arg *arg)
 void
 focusstackcenter(const Arg *arg)
 {
-	Monitor *m;
 	Client *c;
-	int dx, dy;
-	double s, scr_cx, scr_cy;
 
 	focusstack(arg);
-
-	m = selmon;
-	if (!m)
-		return;
-	if (!(c = focustop(m)) || c->isfullscreen)
-		return;
-
-	s = m->zoom_scale;
-	if (fabs(s) < 1e-9)
-		s = 1.0;
-
-	scr_cx = ((m->w.x + m->w.width  / 2.0) - m->zoom_pan_x) / s;
-	scr_cy = ((m->w.y + m->w.height / 2.0) - m->zoom_pan_y) / s;
-
-	dx = (int)llround(scr_cx - (c->geom.x + c->geom.width  / 2.0));
-	dy = (int)llround(scr_cy - (c->geom.y + c->geom.height / 2.0));
-	if (dx == 0 && dy == 0)
-		return;
-
-	canvas_shift(m, dx, dy, animatecanvas);
+	if (selmon && (c = focustop(selmon)))
+		glidetoclient(selmon, c);
 }
 
 void
 focusdir(const Arg *arg)
 {
-	Monitor *m;
 	Client *c, *sel, *best = NULL;
-	double scx, scy, dx, dy, prim, perp, score, bestscore = 0;
-	double s, scr_cx, scr_cy;
-	int cdx, cdy;
+	double scx, scy, dx, dy, prim, perp, score, bestscore = 0, s;
+	Monitor *m = selmon;
 
-	sel = focustop(selmon);
-	if (!sel || (sel->isfullscreen && !client_has_children(sel)))
+	if (!m)
 		return;
-	scx = sel->geom.x + sel->geom.width / 2.0;
-	scy = sel->geom.y + sel->geom.height / 2.0;
+	sel = focustop(m);
+	if (sel && sel->isfullscreen && !client_has_children(sel))
+		return;
+	if (sel) {
+		scx = sel->geom.x + sel->geom.width / 2.0;
+		scy = sel->geom.y + sel->geom.height / 2.0;
+	} else {
+		/* nothing focused: search from the centre of the screen */
+		s = fabs(m->zoom_scale) < 1e-9 ? 1.0 : m->zoom_scale;
+		scx = ((m->w.x + m->w.width  / 2.0) - m->zoom_pan_x) / s;
+		scy = ((m->w.y + m->w.height / 2.0) - m->zoom_pan_y) / s;
+	}
 
 	wl_list_for_each(c, &clients, link) {
-		if (c == sel || !VISIBLEON(c, selmon))
+		if (c == sel || !VISIBLEON(c, m) || client_is_unmanaged(c))
 			continue;
 		dx = c->geom.x + c->geom.width / 2.0 - scx;
 		dy = c->geom.y + c->geom.height / 2.0 - scy;
@@ -2009,26 +2012,34 @@ focusdir(const Arg *arg)
 		return;
 
 	focusclient(best, 1);
+	if (selmon && (c = focustop(selmon)))
+		glidetoclient(selmon, c);
+}
 
-	m = selmon;
-	if (!m)
+/* Pan the canvas (eased, see focusglide*) so that c ends up in the centre of
+ * the monitor's usable area, taking the current zoom into account. */
+void
+glidetoclient(Monitor *m, Client *c)
+{
+	double s, scr_cx, scr_cy;
+	int dx, dy;
+
+	if (!m || !c || c->isfullscreen || c->mon != m)
 		return;
-	if (!(c = focustop(m)) || c->isfullscreen)
-		return;
 
-	s = m->zoom_scale;
-	if (fabs(s) < 1e-9)
-		s = 1.0;
-
+	s = fabs(m->zoom_scale) < 1e-9 ? 1.0 : m->zoom_scale;
 	scr_cx = ((m->w.x + m->w.width  / 2.0) - m->zoom_pan_x) / s;
 	scr_cy = ((m->w.y + m->w.height / 2.0) - m->zoom_pan_y) / s;
 
-	cdx = (int)llround(scr_cx - (c->geom.x + c->geom.width  / 2.0));
-	cdy = (int)llround(scr_cy - (c->geom.y + c->geom.height / 2.0));
-	if (cdx == 0 && cdy == 0)
+	dx = (int)llround(scr_cx - (c->geom.x + c->geom.width  / 2.0));
+	dy = (int)llround(scr_cy - (c->geom.y + c->geom.height / 2.0));
+	if (dx == 0 && dy == 0)
 		return;
 
-	canvas_shift(m, cdx, cdy, animatecanvas);
+	if (focusglide)
+		canvas_glide(m, dx, dy, focusglideduration, focusglidebezier);
+	else
+		canvas_shift(m, dx, dy, 0);
 }
 
 Client *
@@ -3344,6 +3355,7 @@ rendermon(struct wl_listener *listener, void *data)
 	struct timespec now;
 
 	pan_anim_step(m);
+	wallpaper_fade_step(m);
 
 	closeanim_step(m);
 
@@ -3611,7 +3623,7 @@ livecolors_hex(const char *h, uint32_t *rgb)
 static void
 livecolors_load(void)
 {
-	char path[4400], line[256], key[64], val[64];
+	char path[4400], line[4400], key[64], val[64], *p, *e;
 	FILE *f;
 	Client *c, *sel;
 	Monitor *m;
@@ -3623,7 +3635,20 @@ livecolors_load(void)
 	if (!(f = fopen(path, "r")))
 		return;
 	while (fgets(line, sizeof(line), f)) {
-		if (sscanf(line, "%63s %63s", key, val) != 2 || !livecolors_hex(val, &rgb))
+		if (sscanf(line, "%63s %63s", key, val) != 2)
+			continue;
+		if (!strcmp(key, "wallpaper")) {
+			/* "wallpaper /path/to/image": the rest of the line is the path */
+			p = line + strspn(line, " \t");
+			p += strlen(key);
+			p += strspn(p, " \t");
+			e = p + strlen(p);
+			while (e > p && strchr(" \t\r\n", e[-1]))
+				*--e = '\0';
+			wallpaper_set(p);
+			continue;
+		}
+		if (!livecolors_hex(val, &rgb))
 			continue;
 		for (i = 0; i < LENGTH(livecolors); i++) {
 			const LiveColor *lc = &livecolors[i];
@@ -5307,6 +5332,15 @@ pan_anim_cancel(Monitor *m)
 void
 canvas_shift(Monitor *m, int dx, int dy, int animate)
 {
+	canvas_glide(m, dx, dy, animate ? canvasduration : 0.0, canvasbezier);
+}
+
+/* Shift the canvas of m's current tag by (dx, dy). With dur > 0 the move is
+ * animated over dur seconds along the cubic-bezier bez; a glide started while
+ * another one runs continues from the current on-screen position. */
+void
+canvas_glide(Monitor *m, int dx, int dy, double dur, const char *bez)
+{
 	Client *tmp;
 	int tagidx = getcurrenttag(m);
 
@@ -5319,12 +5353,14 @@ canvas_shift(Monitor *m, int dx, int dy, int animate)
 	m->canvas[tagidx].cx += dx;
 	m->canvas[tagidx].cy += dy;
 
-	if (animate && canvasduration > 0.0) {
+	if (dur > 0.0) {
 		m->pan_from_x = m->pan_off_x - dx;
 		m->pan_from_y = m->pan_off_y - dy;
 		m->pan_off_x  = m->pan_from_x;
 		m->pan_off_y  = m->pan_from_y;
 		m->pan_start_ms = lilith_monotonic_ms();
+		m->pan_dur = dur;
+		m->pan_bez = bez;
 		m->pan_anim = 1;
 		wlr_output_schedule_frame(m->wlr_output);
 	}
@@ -5340,12 +5376,12 @@ pan_anim_step(Monitor *m)
 	if (!m->pan_anim)
 		return;
 
-	t = (double)(lilith_monotonic_ms() - m->pan_start_ms) / (canvasduration * 1000.0);
+	t = (double)(lilith_monotonic_ms() - m->pan_start_ms) / (m->pan_dur * 1000.0);
 	if (t >= 1.0) {
 		m->pan_anim = 0;
 		m->pan_off_x = m->pan_off_y = 0.0;
 	} else {
-		e = bezier_ease(canvasbezier, t);
+		e = bezier_ease(m->pan_bez, t);
 		m->pan_off_x = m->pan_from_x * (1.0 - e);
 		m->pan_off_y = m->pan_from_y * (1.0 - e);
 	}
