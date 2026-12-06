@@ -152,6 +152,7 @@ ipc_init(void)
 {
 	const char *dir = getenv("LILITH_IPC_DIR"), *rt = getenv("XDG_RUNTIME_DIR");
 	char path[4200];
+	struct stat st;
 
 	if (dir && *dir)
 		snprintf(ipc_dir, sizeof(ipc_dir), "%s", dir);
@@ -164,6 +165,8 @@ ipc_init(void)
 		return;
 	}
 	snprintf(path, sizeof(path), "%s/cmd", ipc_dir);
+	if (stat(path, &st) == 0 && !S_ISFIFO(st.st_mode))
+		unlink(path); /* e.g. a plain file left by a stray `echo > cmd` */
 	if (mkfifo(path, 0600) < 0 && errno != EEXIST)
 		return;
 	ipc_open();
