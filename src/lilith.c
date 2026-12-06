@@ -3222,35 +3222,6 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
 	struct wlr_surface *surface = NULL;
 	struct wlr_pointer_constraint_v1 *constraint;
 
-	xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy);
-
-	if (cursor_mode == CurPressed && !seat->drag
-			&& surface != seat->pointer_state.focused_surface
-			&& toplevel_from_wlr_surface(seat->pointer_state.focused_surface, &w, &l) >= 0) {
-		c = w;
-		surface = seat->pointer_state.focused_surface;
-		if (l) {
-			sx = cursor->x - l->scene->node.x;
-			sy = cursor->y - l->scene->node.y;
-		} else if (w && w->mon && fabs(w->mon->zoom_scale - 1.0) >= 1e-9) {
-			double s = w->mon->zoom_scale;
-			int scene_x = (int)llround((double)w->geom.x * s + w->mon->zoom_pan_x);
-			int scene_y = (int)llround((double)w->geom.y * s + w->mon->zoom_pan_y);
-			int bw_s    = MAX(1, (int)llround((double)w->bw * s));
-			int gw_s    = (int)llround((double)w->geom.width  * s);
-			int gh_s    = (int)llround((double)w->geom.height * s);
-			int inner_w = MAX(1, gw_s - 2 * bw_s);
-			int inner_h = MAX(1, gh_s - 2 * bw_s);
-			double cw   = (double)MAX(1, w->geom.width  - 2 * w->bw);
-			double ch   = (double)MAX(1, w->geom.height - 2 * w->bw);
-			sx = (cursor->x - (scene_x + bw_s)) * cw / (double)inner_w;
-			sy = (cursor->y - (scene_y + bw_s)) * ch / (double)inner_h;
-		} else {
-			sx = cursor->x - w->geom.x;
-			sy = cursor->y - w->geom.y;
-		}
-	}
-
 	if (time) {
 		wlr_relative_pointer_manager_v1_send_relative_motion(
 				relative_pointer_mgr, seat, (uint64_t)time * 1000,
@@ -3370,6 +3341,37 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
 			resize(grabc, geo, 1);
 		}
 		return;
+	}
+
+	/* Find what is under the cursor only now that it has moved, so hover
+	 * and sloppy focus follow this event instead of the previous one. */
+	xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy);
+
+	if (cursor_mode == CurPressed && !seat->drag
+			&& surface != seat->pointer_state.focused_surface
+			&& toplevel_from_wlr_surface(seat->pointer_state.focused_surface, &w, &l) >= 0) {
+		c = w;
+		surface = seat->pointer_state.focused_surface;
+		if (l) {
+			sx = cursor->x - l->scene->node.x;
+			sy = cursor->y - l->scene->node.y;
+		} else if (w && w->mon && fabs(w->mon->zoom_scale - 1.0) >= 1e-9) {
+			double s = w->mon->zoom_scale;
+			int scene_x = (int)llround((double)w->geom.x * s + w->mon->zoom_pan_x);
+			int scene_y = (int)llround((double)w->geom.y * s + w->mon->zoom_pan_y);
+			int bw_s    = MAX(1, (int)llround((double)w->bw * s));
+			int gw_s    = (int)llround((double)w->geom.width  * s);
+			int gh_s    = (int)llround((double)w->geom.height * s);
+			int inner_w = MAX(1, gw_s - 2 * bw_s);
+			int inner_h = MAX(1, gh_s - 2 * bw_s);
+			double cw   = (double)MAX(1, w->geom.width  - 2 * w->bw);
+			double ch   = (double)MAX(1, w->geom.height - 2 * w->bw);
+			sx = (cursor->x - (scene_x + bw_s)) * cw / (double)inner_w;
+			sy = (cursor->y - (scene_y + bw_s)) * ch / (double)inner_h;
+		} else {
+			sx = cursor->x - w->geom.x;
+			sy = cursor->y - w->geom.y;
+		}
 	}
 
 	if (!surface && !seat->drag && !spawnregion_active)
