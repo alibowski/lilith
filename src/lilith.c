@@ -3394,6 +3394,12 @@ resize(Client *c, struct wlr_box geo, int interact)
 	if (!c->isfloating || cursor_mode == CurResize)
 		applybounds(c, bbox);
 
+	/* Never hand wlroots a size smaller than the borders: a negative
+	 * width/height trips an assertion in wlr_xdg_toplevel_set_size and
+	 * aborts the whole compositor. */
+	c->geom.width  = MAX(1 + 2 * (int)c->bw, c->geom.width);
+	c->geom.height = MAX(1 + 2 * (int)c->bw, c->geom.height);
+
 	zoom_update_scene_client(c);
 
 	c->resize = client_set_size(c, c->geom.width - 2 * c->bw,
