@@ -721,6 +721,12 @@ static struct wlr_scene_rect *spawnregion_border[8] = {NULL, NULL, NULL, NULL, N
 #ifndef focusglide
 #define focusglide animatecanvas
 #endif
+
+/* Window open: fraction of openduration after which the window is fully
+ * opaque (linear ramp); 0 = opacity follows openbezier like the scale. */
+#ifndef openalphaend
+#define openalphaend 0.0
+#endif
 #ifndef focusglideduration
 #define focusglideduration canvasduration
 #endif
@@ -2867,7 +2873,12 @@ closeanim_step(Monitor *m)
 			k = a->k0 + (1.0 - a->k0) * e;
 			if (k < 0.01)
 				k = 0.01;
-			alpha = a->a0 + (1.0 - a->a0) * e;
+			/* Opacity either follows the easing curve or ramps
+			 * linearly to full at openalphaend of the duration. */
+			if (openalphaend > 0.0)
+				alpha = a->a0 + (1.0 - a->a0) * MIN(1.0, t / openalphaend);
+			else
+				alpha = a->a0 + (1.0 - a->a0) * e;
 			if (alpha < 0.0)
 				alpha = 0.0;
 			if (alpha > 1.0)
