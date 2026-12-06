@@ -3119,13 +3119,17 @@ mapnotify(struct wl_listener *listener, void *data)
 
 	for (i = 0; i < 4; i++) {
 		c->inner_border[i] = wlr_scene_rect_create(c->scene, 0, 0,
-			c->isurgent ? urgent_inner_border_color : unfocused_inner_border_color);
+			(const float[4]){0});
 		c->inner_border[i]->node.data = c;
 
 		c->outer_border[i] = wlr_scene_rect_create(c->scene, 0, 0,
-			c->isurgent ? urgent_outer_border_color : unfocused_outer_border_color);
+			(const float[4]){0});
 		c->outer_border[i]->node.data = c;
 	}
+	if (c->isurgent)
+		client_set_border_color(c, urgent_inner_border_color, urgent_outer_border_color);
+	else
+		client_set_border_color(c, unfocused_inner_border_color, unfocused_outer_border_color);
 
 	client_set_tiled(c, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
 
