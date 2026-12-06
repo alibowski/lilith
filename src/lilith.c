@@ -513,6 +513,7 @@ static void closeanim_step(Monitor *m);
 static void closeanim_flush(Monitor *m);
 static void openanim_reveal(Client *c);
 static void openanim_start(Client *c);
+static void spawnregion_reveal(const struct wlr_box *geo);
 static void openanim_abort(Client *c);
 static void tagopen_start(Monitor *m);
 static void tagslide_capture(Monitor *m, int dir, uint32_t newtags);
@@ -6680,11 +6681,8 @@ spawnregion_finish(void)
 coords_done:
 
 	if (w < 10 || h < 10) {
-		if (waiting_geo_client) {
-			wlr_scene_node_set_enabled(&waiting_geo_client->scene->node, 1);
-			focusclient(waiting_geo_client, 1);
-			waiting_geo_client = NULL;
-		}
+		if (waiting_geo_client)
+			spawnregion_reveal(NULL);
 		return;
 	}
 
@@ -6695,16 +6693,28 @@ coords_done:
 	has_pending_spawn_geo    = 1;
 
 	if (waiting_geo_client) {
-		if (selmon)
-			waiting_geo_client->tags = selmon->tagset[selmon->seltags];
-		waiting_geo_client->isfloating = 1;
-		resize(waiting_geo_client, pending_spawn_geo, 0);
-		wlr_scene_node_set_enabled(&waiting_geo_client->scene->node, 1);
-		focusclient(waiting_geo_client, 1);
-
-		waiting_geo_client = NULL;
+		spawnregion_reveal(&pending_spawn_geo);
 		has_pending_spawn_geo = 0;
 	}
+}
+
+/* Show the window that waited for a spawn region, at geo if given, with the
+ * open animation (mapnotify could not play it while the window was hidden). */
+static void
+spawnregion_reveal(const struct wlr_box *geo)
+{
+	Client *c = waiting_geo_client;
+
+	waiting_geo_client = NULL;
+	if (geo) {
+		if (selmon)
+			c->tags = selmon->tagset[selmon->seltags];
+		c->isfloating = 1;
+		resize(c, *geo, 0);
+	}
+	wlr_scene_node_set_enabled(&c->scene->node, 1);
+	focusclient(c, 1);
+	openanim_start(c);
 }
 
 void
