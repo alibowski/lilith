@@ -71,12 +71,16 @@
 #define movecanvasmouse_multiplier_is_affected_by_zoom 0  /* 1 = mouse canvas dragging is divided by the zoom factor, 0 = raw pointer distance */
 #define ZOOM_IN_TOWARDS_CURSOR 0  /* reserved: not read by the current code (zoom is anchored at the center of the monitor) */
 #define ZOOM_OUT_TOWARDS_CURSOR 0  /* reserved: not read by the current code (zoom is anchored at the center of the monitor) */
-/* Sharp text when zoomed: once the zoom settles, clients that support
- * wp_fractional_scale_v1 (foot, GTK4, Qt6, Chromium...) re-render at
- * output scale x zoom, so the scene shows their buffer 1:1.  Others (and
- * everything during the zoom animation) are resampled with zoomnearest's
- * filter.  All four have built-in defaults and may be left out. */
-#define zoomclientscale 1  /* 1 = ask clients to render at the zoomed size, 0 = always scale their 1x buffer */
+/* Text when zoomed out: windows are drawn from their 1x buffer, shrunk
+ * smoothly (from box-filtered halved copies below 50%), so text stays
+ * clean and keeps its layout.  zoomclientscale 1 instead asks clients
+ * that support wp_fractional_scale_v1 to re-render at output scale x zoom
+ * once the zoom settles: sharper in GTK4 and Chromium, but terminals that
+ * lay text out on a pixel grid (foot, kitty, Alacritty...) then change
+ * their number of columns and rows, reflowing at every zoom change, and
+ * tiny fonts get hinted into blocky glyphs.  All four have built-in
+ * defaults and may be left out. */
+#define zoomclientscale 0  /* 1 = ask clients to render at the zoomed size, 0 = always shrink their 1x buffer */
 #define zoomclientscalemin 0.25  /* never ask clients to render below this zoom (the rest is downscaled) */
 #define zoomsettlems 120  /* ms the zoom must stay still before clients are asked to re-render */
 #define zoomnearest 0  /* filter for scaled windows: 0 = bilinear (smooth), 1 = nearest (sharp but drops pixel rows, garbling text) */

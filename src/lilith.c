@@ -11,11 +11,13 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
+#include <drm_fourcc.h>
 #include <scenefx/render/fx_renderer/fx_renderer.h>
 #include <scenefx/types/wlr_scene.h>
 #include <wlr/backend.h>
 #include <wlr/backend/libinput.h>
 #include <wlr/render/allocator.h>
+#include <wlr/render/swapchain.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_alpha_modifier_v1.h>
 #include <wlr/types/wlr_compositor.h>
@@ -722,7 +724,7 @@ static struct wlr_scene_rect *spawnregion_border[8] = {NULL, NULL, NULL, NULL, N
 #define zoomnearest 0
 #endif
 #ifndef zoomclientscale
-#define zoomclientscale 1
+#define zoomclientscale 0
 #endif
 #ifndef zoomclientscalemin
 #define zoomclientscalemin 0.25
@@ -6055,16 +6057,18 @@ popup_zoom_commit(struct wl_listener *listener, void *data)
 }
 
 /*
- * Zoom-aware client rendering.
+ * Zoom-aware client rendering (zoomclientscale, off by default).
  *
- * Zooming scales each window's buffer in the scene graph.  Shrinking a
- * 1x text buffer throws pixels away, so terminal text breaks up.  Once a
- * zoom level has settled we instead ask clients to render at
- * output_scale * zoom through wp_fractional_scale_v1 (foot, GTK4, Qt6,
- * Chromium...).  Their logical size on the canvas does not change; they
- * just hand us a buffer that is already the size it is shown at, which
- * the scene then draws 1:1.  Clients without fractional-scale support
- * keep rendering at 1x and keep being scaled (bilinear) as before.
+ * Zooming scales each window's buffer in the scene graph.  With
+ * zoomclientscale, once a zoom level has settled we instead ask clients
+ * to render at output_scale * zoom through wp_fractional_scale_v1 (GTK4,
+ * Qt6, Chromium, foot...).  Their logical size on the canvas does not
+ * change; they just hand us a buffer that is already the size it is
+ * shown at, which the scene then draws 1:1.  Clients without
+ * fractional-scale support keep rendering at 1x and keep being scaled.
+ * It is off by default because clients that lay out on a pixel grid
+ * change their layout with the scale: terminals reflow to a different
+ * number of columns and rows each time the zoom settles.
  * Popups are drawn at their logical size, so they keep the output scale.
  */
 typedef struct {
@@ -6248,6 +6252,226 @@ zoom_native_size(Client *c, struct wlr_surface *surf, int *w, int *h)
 	return 1;
 }
 
+/*
+ * Downscaled copies of client buffers.
+ *
+ * A bilinear sample only reads the 2x2 texels around it, so a buffer drawn
+ * at less than half its size skips texels: thin strokes such as text come
+ * and go, which looks jagged and shimmers while zooming.  Halving with a
+ * bilinear sample in the middle of each 2x2 block is an exact box filter,
+ * so while a surface is shown below half its buffer size it is halved as
+ * often as needed to get back above one half, and the scene shows that
+ * copy instead.  The copy is redone when the client commits a new buffer
+ * and dropped as soon as the surface is shown at half its size or more.
+ */
+#define ZOOMLOD_MAX 3
+
+/* exported by wlroots, but only declared in one of its private headers */
+const struct wlr_drm_format_set *wlr_renderer_get_render_formats(struct wlr_renderer *renderer);
+
+typedef struct {
+	struct wlr_addon addon;
+	struct wlr_scene_buffer *buf;
+	struct wlr_surface *surface;
+	struct wl_listener commit;
+	int level; /* number of halvings, >= 1 */
+	struct wlr_swapchain *chain[ZOOMLOD_MAX];
+	struct wlr_buffer *shown; /* the copy last given to buf */
+	struct wlr_fbox src_box; /* the client's source box, set by wlr_scene */
+} ZoomLod;
+
+static void zoomlod_destroy(struct wlr_addon *addon);
+
+static const struct wlr_addon_interface zoomlod_impl = {
+	.name = "lilith_zoom_lod",
+	.destroy = zoomlod_destroy,
+};
+
+static ZoomLod *
+zoomlod_get(struct wlr_scene_buffer *buf)
+{
+	struct wlr_addon *a = wlr_addon_find(&buf->node.addons, buf, &zoomlod_impl);
+	ZoomLod *lod;
+	return a ? wl_container_of(a, lod, addon) : NULL;
+}
+
+/* Source box of the buffer the client attached, as wlr_scene set it. */
+static struct wlr_fbox
+zoom_client_src_box(struct wlr_scene_buffer *buf)
+{
+	ZoomLod *lod = zoomlod_get(buf);
+	return lod && lod->shown && buf->buffer == lod->shown ? lod->src_box : buf->src_box;
+}
+
+/* Number of halvings needed for buf's content to be drawn at half its
+ * pixel size or more. */
+static int
+zoomlod_level(struct wlr_scene_buffer *buf, struct wlr_surface *surf, double oscale)
+{
+	struct wlr_fbox src = zoom_client_src_box(buf);
+	double sw, sh, r;
+	int level = 0;
+
+	if (!surf->buffer || !surf->buffer->texture || buf->dst_width <= 0 || buf->dst_height <= 0)
+		return 0;
+	sw = wlr_fbox_empty(&src) ? surf->buffer->texture->width : src.width;
+	sh = wlr_fbox_empty(&src) ? surf->buffer->texture->height : src.height;
+	if (surf->current.transform & WL_OUTPUT_TRANSFORM_90) {
+		double t = sw; sw = sh; sh = t;
+	}
+	r = MIN(buf->dst_width * oscale / sw, buf->dst_height * oscale / sh);
+	/* a hair below one half, bilinear is still a 2x2 box filter, while a
+	 * halved copy would get stretched by a fraction of a pixel and blur */
+	while (r < 0.49 && level < ZOOMLOD_MAX) {
+		r *= 2.0;
+		level++;
+	}
+	return level;
+}
+
+/* Halve the client's current buffer lod->level times and show the result. */
+static int
+zoomlod_render(ZoomLod *lod)
+{
+	struct wlr_client_buffer *cb = lod->surface->buffer;
+	struct wlr_linux_drm_syncobj_surface_v1_state *sync;
+	struct wlr_texture *tex;
+	struct wlr_buffer *out = NULL;
+	struct wlr_render_pass *pass;
+	struct wlr_fbox box;
+	const struct wlr_drm_format *fmt;
+	int i, w, h, ok;
+
+	if (!cb || !(tex = cb->texture) || !alloc
+			|| !(fmt = wlr_drm_format_set_get(wlr_renderer_get_render_formats(drw),
+				DRM_FORMAT_ARGB8888)))
+		return 0;
+	sync = wlr_linux_drm_syncobj_v1_get_surface_state(lod->surface);
+	for (i = lod->level; i < ZOOMLOD_MAX; i++) {
+		wlr_swapchain_destroy(lod->chain[i]);
+		lod->chain[i] = NULL;
+	}
+
+	for (i = 0; i < lod->level; i++) {
+		w = MAX(1, ((int)tex->width + 1) / 2);
+		h = MAX(1, ((int)tex->height + 1) / 2);
+		if (lod->chain[i] && (lod->chain[i]->width != w || lod->chain[i]->height != h)) {
+			wlr_swapchain_destroy(lod->chain[i]);
+			lod->chain[i] = NULL;
+		}
+		if (!lod->chain[i] && !(lod->chain[i] = wlr_swapchain_create(alloc, w, h, fmt)))
+			goto fail;
+
+		ok = 0;
+		if (out)
+			wlr_buffer_unlock(out);
+		if ((out = wlr_swapchain_acquire(lod->chain[i]))
+				&& (pass = wlr_renderer_begin_buffer_pass(drw, out, NULL))) {
+			wlr_render_pass_add_texture(pass, &(struct wlr_render_texture_options){
+				.texture = tex,
+				.dst_box = { .width = w, .height = h },
+				.filter_mode = WLR_SCALE_FILTER_BILINEAR,
+				.blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+				.wait_timeline = i == 0 && sync ? sync->acquire_timeline : NULL,
+				.wait_point = i == 0 && sync ? sync->acquire_point : 0,
+			});
+			ok = wlr_render_pass_submit(pass);
+		}
+		if (i > 0)
+			wlr_texture_destroy(tex);
+		if (!ok)
+			goto fail;
+		if (i + 1 < lod->level && !(tex = wlr_texture_from_buffer(drw, out)))
+			goto fail;
+	}
+
+	box = lod->src_box;
+	if (!wlr_fbox_empty(&box)) {
+		double fx = (double)out->width / cb->texture->width;
+		double fy = (double)out->height / cb->texture->height;
+		box = (struct wlr_fbox){ box.x * fx, box.y * fy, box.width * fx, box.height * fy };
+	}
+	wlr_scene_buffer_set_buffer(lod->buf, out);
+	wlr_scene_buffer_set_source_box(lod->buf, &box);
+	lod->shown = out;
+	wlr_buffer_unlock(out);
+	return 1;
+
+fail:
+	if (out)
+		wlr_buffer_unlock(out);
+	return 0;
+}
+
+/* Give the scene buffer back the client's own buffer. */
+static void
+zoomlod_drop(ZoomLod *lod)
+{
+	if (lod->shown && lod->buf->buffer == lod->shown) {
+		wlr_scene_buffer_set_buffer(lod->buf,
+				lod->surface->buffer ? &lod->surface->buffer->base : NULL);
+		wlr_scene_buffer_set_source_box(lod->buf, &lod->src_box);
+	}
+	zoomlod_destroy(&lod->addon);
+}
+
+/* Runs after wlr_scene's own commit handler, which has just put the
+ * client's new buffer on the scene buffer. */
+static void
+zoomlod_commit(struct wl_listener *listener, void *data)
+{
+	ZoomLod *lod = wl_container_of(listener, lod, commit);
+
+	if (!lod->surface->buffer || lod->buf->buffer != &lod->surface->buffer->base)
+		return;
+	lod->src_box = lod->buf->src_box;
+	lod->shown = NULL;
+	if (!zoomlod_render(lod))
+		zoomlod_drop(lod);
+}
+
+static void
+zoomlod_update(struct wlr_scene_buffer *buf, struct wlr_surface *surf, int level)
+{
+	ZoomLod *lod = zoomlod_get(buf);
+
+	if (!level) {
+		if (lod)
+			zoomlod_drop(lod);
+		return;
+	}
+	if (lod && lod->level == level)
+		return;
+	if (!lod) {
+		/* only start from the client's buffer, as wlr_scene set it */
+		if (!surf->buffer || buf->buffer != &surf->buffer->base)
+			return;
+		lod = ecalloc(1, sizeof(*lod));
+		lod->buf = buf;
+		lod->surface = surf;
+		lod->src_box = buf->src_box;
+		wlr_addon_init(&lod->addon, &buf->node.addons, buf, &zoomlod_impl);
+		lod->commit.notify = zoomlod_commit;
+		wl_signal_add(&surf->events.commit, &lod->commit);
+	}
+	lod->level = level;
+	if (!zoomlod_render(lod))
+		zoomlod_drop(lod);
+}
+
+void
+zoomlod_destroy(struct wlr_addon *addon)
+{
+	ZoomLod *lod = wl_container_of(addon, lod, addon);
+	int i;
+
+	wl_list_remove(&lod->commit.link);
+	wlr_addon_finish(&lod->addon);
+	for (i = 0; i < ZOOMLOD_MAX; i++)
+		wlr_swapchain_destroy(lod->chain[i]);
+	free(lod);
+}
+
 void
 zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 {
@@ -6255,75 +6479,64 @@ zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 	Monitor *m;
 	struct wlr_scene_surface *ss;
 	struct wlr_surface *surf;
+	struct wlr_subsurface *sub;
 	double s;
-	int lw, lh;
+	int w, h, bw, fw, fh;
 
 	(void)sx; (void)sy;
 
-	if (!c || !(m = c->mon) || !buf->buffer)
+	if (!c || !(m = c->mon) || !(ss = wlr_scene_surface_try_from_buffer(buf)))
 		return;
+	surf = ss->surface;
+	s = c->isfullscreen ? 1.0 : m->zoom_scale;
 
 	wlr_scene_buffer_set_filter_mode(buf,
 			zoomnearest ? WLR_SCALE_FILTER_NEAREST : WLR_SCALE_FILTER_BILINEAR);
 
-	if (c->isfullscreen) {
-		wlr_scene_buffer_set_dest_size(buf, 0, 0);
-		return;
-	}
+	/* keep subsurfaces at the same place relative to their parent */
+	if ((sub = wlr_subsurface_try_from_wlr_surface(surf)) && buf->node.parent)
+		wlr_scene_node_set_position(&buf->node.parent->node,
+				(int)llround(sub->current.x * s), (int)llround(sub->current.y * s));
 
-	s = m->zoom_scale;
+	if (!buf->buffer)
+		return;
+
 	if (fabs(s - 1.0) < 1e-9) {
-		wlr_scene_buffer_set_dest_size(buf, 0, 0);
+		zoomlod_update(buf, surf, 0);
+		if (scene_buffer_natural_size(buf, &w, &h))
+			wlr_scene_buffer_set_dest_size(buf, w, h);
 		return;
 	}
 
-	ss = wlr_scene_surface_try_from_buffer(buf);
-	if (ss && wlr_surface_get_root_surface(ss->surface) == client_surface(c)
-			&& !client_is_x11(c)) {
-		zoom_buf_hook(buf);
+	if (surf == client_surface(c)) {
+		if (!client_is_x11(c))
+			zoom_buf_hook(buf);
 		/* rendered for this zoom already: show it 1:1, no resampling */
-		if (zoom_native_size(c, ss->surface, &lw, &lh)) {
-			wlr_scene_buffer_set_dest_size(buf, lw, lh);
+		if (zoom_native_size(c, surf, &w, &h)) {
+			wlr_scene_buffer_set_dest_size(buf, w, h);
+			zoomlod_update(buf, surf, 0);
 			return;
 		}
+	} else if (wlr_surface_get_root_surface(surf) == client_surface(c) && !client_is_x11(c)) {
+		zoom_buf_hook(buf);
 	}
-	if (ss && (surf = ss->surface)) {
-		if (surf->current.viewport.has_dst) {
-			lw = surf->current.viewport.dst_width;
-			lh = surf->current.viewport.dst_height;
-		} else {
-			lw = surf->current.width;
-			lh = surf->current.height;
-		}
-		if (lw <= 0 || lh <= 0) {
-			lw = buf->buffer->width;
-			lh = buf->buffer->height;
-		}
-	} else {
-		lw = buf->buffer->width;
-		lh = buf->buffer->height;
+	if (!scene_buffer_natural_size(buf, &w, &h))
+		return;
+	w = MAX(1, (int)llround(w * s));
+	h = MAX(1, (int)llround(h * s));
+	if (surf == client_surface(c)) {
+		/* where that only differs by rounding, fill the zoomed frame
+		 * inside the borders exactly, leaving no gap next to them */
+		bw = (int)llround((double)c->bw * s);
+		fw = MAX(1, (int)llround((double)c->geom.width * s) - 2 * bw);
+		fh = MAX(1, (int)llround((double)c->geom.height * s) - 2 * bw);
+		if (abs(w - fw) <= 1)
+			w = fw;
+		if (abs(h - fh) <= 1)
+			h = fh;
 	}
-
-	{
-		int _bw     = (int)llround((double)c->bw * s);
-		int gw      = (int)llround((double)c->geom.width  * s);
-		int gh      = (int)llround((double)c->geom.height * s);
-		int inner_w = MAX(1, gw - 2 * _bw);
-		int inner_h = MAX(1, gh - 2 * _bw);
-
-		if (ss && ss->surface == client_surface(c)) {
-			wlr_scene_buffer_set_dest_size(buf, inner_w, inner_h);
-			return;
-		}
-
-		{
-			double cw = (double)MAX(1, c->geom.width  - 2 * c->bw);
-			double ch = (double)MAX(1, c->geom.height - 2 * c->bw);
-			wlr_scene_buffer_set_dest_size(buf,
-				MAX(1, (int)llround((double)lw * (double)inner_w / cw)),
-				MAX(1, (int)llround((double)lh * (double)inner_h / ch)));
-		}
-	}
+	wlr_scene_buffer_set_dest_size(buf, w, h);
+	zoomlod_update(buf, surf, zoomlod_level(buf, surf, m->wlr_output->scale));
 }
 
 void
@@ -6401,7 +6614,9 @@ zoom_update_scene_client(Client *c)
 
 	if (e < 1.0)
 		wlr_scene_node_for_each_buffer(&c->scene_surface->node, geoanim_scale_buffers, c);
-	else if (fabs(s - 1.0) >= 1e-9 && !c->isfullscreen)
+	else
+		/* also at zoom 1 and fullscreen, to undo zoomed sizes right
+		 * away rather than on the client's next commit */
 		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
 
 	fx_client_update(c, gw, gh, ob_s, ib_s, c->isfullscreen ? 1.0 : s);
