@@ -987,6 +987,23 @@ arrangelayers(Monitor *m)
 	for (i = 3; i >= 0; i--)
 		arrangelayer(m, &m->layers[i], &usable_area, 0);
 
+	/* A layer that held the keyboard exclusively but has since dropped it
+	 * while staying mapped (the shell's notch after the launcher closes):
+	 * hand the keyboard back, otherwise focusclient() keeps refusing every
+	 * window until some layer happens to unmap. */
+	for (i = 0; i < 4 && exclusive_focus; i++) {
+		wl_list_for_each(l, &m->layers[i], link) {
+			if (l != exclusive_focus)
+				continue;
+			if (!l->layer_surface->current.keyboard_interactive || !l->mapped) {
+				exclusive_focus = NULL;
+				if (l->layer_surface->surface == seat->keyboard_state.focused_surface)
+					focusclient(focustop(selmon), 1);
+			}
+			break;
+		}
+	}
+
 	for (i = 0; i < (int)LENGTH(layers_above_shell); i++) {
 		wl_list_for_each_reverse(l, &m->layers[layers_above_shell[i]], link) {
 			if (locked || !l->layer_surface->current.keyboard_interactive || !l->mapped)
@@ -2083,7 +2100,11 @@ focusclient(Client *c, int lift)
 	if (old && (!c || client_surface(c) != old)) {
 		if (old_client_type == LayerShell && wlr_scene_node_coords(
 					&old_l->scene->node, &unused_lx, &unused_ly)
-				&& old_l->layer_surface->current.layer >= ZWLR_LAYER_SHELL_V1_LAYER_TOP) {
+				&& old_l->layer_surface->current.layer >= ZWLR_LAYER_SHELL_V1_LAYER_TOP
+				&& old_l->layer_surface->current.keyboard_interactive) {
+			/* a panel that still wants the keyboard keeps it; one that
+			 * dropped it (the notch after the launcher closes) must not
+			 * hold it forever just because it stays on screen */
 			return;
 		} else if (old_c && old_c == exclusive_focus && client_wants_focus(old_c)) {
 			return;
