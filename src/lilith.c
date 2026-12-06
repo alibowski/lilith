@@ -124,6 +124,7 @@ typedef struct {
 	struct wlr_scene_rect *inner_border[4];
 	struct wlr_scene_rect *outer_border[4];
 	struct wlr_scene_shadow *shadow; /* fx.h, NULL unless windowshadow */
+	struct wlr_scene_buffer *rim[4];
 
 	struct wlr_scene_tree *scene_surface;
 	struct wl_list link;
@@ -5406,6 +5407,7 @@ unmapnotify(struct wl_listener *listener, void *data)
 	c->minimized = 0;
 	wlr_scene_node_destroy(&c->scene->node);
 	c->shadow = NULL;
+	memset(c->rim, 0, sizeof(c->rim));
 	printstatus();
 	motionnotify(0, NULL, 0, 0, 0, 0);
 }

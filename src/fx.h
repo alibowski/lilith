@@ -13,6 +13,8 @@
  * All settings are optional; the defaults keep the old (flat) look.
  */
 
+#include <wlr/interfaces/wlr_buffer.h>
+
 #ifndef windowradius
 #define windowradius 0  /* corner radius of windows in px (0 = square) */
 #endif
@@ -30,6 +32,15 @@
 #endif
 #ifndef windowshadow_offset_y
 #define windowshadow_offset_y 6
+#endif
+#ifndef windowrim
+#define windowrim 0.0
+#endif
+#ifndef windowrim_reach
+#define windowrim_reach 0.6
+#endif
+#ifndef windowrim_back
+#define windowrim_back 0.5
 #endif
 #ifndef blur_enable
 #define blur_enable 0  /* 1 = frosted glass behind translucent windows and blur_layer_namespaces */
@@ -69,9 +80,113 @@
 static const char *const fx_blur_namespaces[] = blur_layer_namespaces;
 static struct wlr_scene_tree *fx_blur_layer;
 
+typedef struct {
+	struct wlr_buffer base;
+	uint32_t px[256];
+} FxRimRamp;
+
+static FxRimRamp *fx_rim_ramp;
+
+static bool
+fx_rim_begin(struct wlr_buffer *buffer, uint32_t flags, void **data,
+		uint32_t *format, size_t *stride)
+{
+	FxRimRamp *r = wl_container_of(buffer, r, base);
+
+	if (flags & WLR_BUFFER_DATA_PTR_ACCESS_WRITE)
+		return false;
+	*data = r->px;
+	*format = DRM_FORMAT_ARGB8888;
+	*stride = sizeof(r->px);
+	return true;
+}
+
+static void
+fx_rim_end(struct wlr_buffer *buffer)
+{
+}
+
+static void
+fx_rim_destroy(struct wlr_buffer *buffer)
+{
+	FxRimRamp *r = wl_container_of(buffer, r, base);
+
+	free(r);
+}
+
+static const struct wlr_buffer_impl fx_rim_impl = {
+	.destroy = fx_rim_destroy,
+	.begin_data_ptr_access = fx_rim_begin,
+	.end_data_ptr_access = fx_rim_end,
+};
+
+static void
+fx_rim_init(void)
+{
+	int i;
+
+	if (windowrim <= 0)
+		return;
+	fx_rim_ramp = ecalloc(1, sizeof(*fx_rim_ramp));
+	for (i = 0; i < 256; i++) {
+		double fade = 1.0 - i / 255.0;
+		uint32_t a = (uint32_t)lround(255.0 * MIN(1.0, windowrim) * fade * fade);
+		fx_rim_ramp->px[i] = a << 24 | a << 16 | a << 8 | a;
+	}
+	wlr_buffer_init(&fx_rim_ramp->base, &fx_rim_impl, 256, 1);
+}
+
+static bool
+fx_rim_no_input(struct wlr_scene_buffer *buf, double *sx, double *sy)
+{
+	return false;
+}
+
+static void
+fx_client_rim(Client *c, int gw, int gh, int ob, int ringradius, int on)
+{
+	static const enum wl_output_transform turn[4] = {
+		WL_OUTPUT_TRANSFORM_NORMAL, WL_OUTPUT_TRANSFORM_FLIPPED_90,
+		WL_OUTPUT_TRANSFORM_FLIPPED, WL_OUTPUT_TRANSFORM_270,
+	};
+	int i, inset = ringradius / 2;
+	int len[4], x[4], y[4], w[4], h[4];
+
+	if (!fx_rim_ramp)
+		return;
+	if (!on || ob <= 0) {
+		for (i = 0; i < 4; i++)
+			if (c->rim[i])
+				wlr_scene_node_set_enabled(&c->rim[i]->node, 0);
+		return;
+	}
+	len[0] = len[2] = MAX(1, (int)lround((gw - 2 * inset) * windowrim_reach));
+	len[1] = len[3] = MAX(1, (int)lround((gh - 2 * inset) * windowrim_reach));
+	x[0] = inset; y[0] = 0; w[0] = len[0]; h[0] = ob;
+	x[1] = 0; y[1] = inset; w[1] = ob; h[1] = len[1];
+	x[2] = gw - inset - len[2]; y[2] = gh - ob; w[2] = len[2]; h[2] = ob;
+	x[3] = gw - ob; y[3] = gh - inset - len[3]; w[3] = ob; h[3] = len[3];
+	for (i = 0; i < 4; i++) {
+		if (!c->rim[i]) {
+			c->rim[i] = wlr_scene_buffer_create(c->scene, &fx_rim_ramp->base);
+			if (!c->rim[i])
+				return;
+			c->rim[i]->node.data = c;
+			c->rim[i]->point_accepts_input = fx_rim_no_input;
+			wlr_scene_buffer_set_transform(c->rim[i], turn[i]);
+			wlr_scene_buffer_set_opacity(c->rim[i], i < 2 ? 1.0f : (float)windowrim_back);
+			wlr_scene_node_place_below(&c->rim[i]->node, &c->scene_surface->node);
+		}
+		wlr_scene_buffer_set_dest_size(c->rim[i], w[i], h[i]);
+		wlr_scene_node_set_position(&c->rim[i]->node, x[i], y[i]);
+		wlr_scene_node_set_enabled(&c->rim[i]->node, 1);
+	}
+}
+
 static void
 fx_init(void)
 {
+	fx_rim_init();
 	wlr_scene_set_blur_data(scene, blur_passes, blur_radius, (float)blur_noise,
 			(float)blur_brightness, (float)blur_contrast, (float)blur_saturation);
 }
@@ -309,6 +424,8 @@ fx_client_update(Client *c, int gw, int gh, int ob, int ib, double s)
 			wlr_scene_node_set_enabled(&c->inner_border[i]->node, 1);
 		}
 	}
+
+	fx_client_rim(c, gw, gh, ob, d.radius ? d.radius + bw : 0, !square);
 
 	if (windowshadow && !square) {
 		float sigma = (float)(windowshadow_blur * s);
