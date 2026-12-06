@@ -5502,38 +5502,10 @@ restore_canvas_positions(Monitor *m)
 void
 centerwindow(const Arg *arg)
 {
-	Monitor *m;
-	Client *tmp;
-	int tagidx, screen_cx, screen_cy, win_cx, win_cy, dx, dy;
 	Client *c = (arg && arg->v) ? (Client *)arg->v : focustop(selmon);
 
-	if (!c || !c->mon)
-		return;
-
-	m = c->mon;
-	tagidx = getcurrenttag(m);
-
-	screen_cx = m->w.x + m->w.width  / 2;
-	screen_cy = m->w.y + m->w.height / 2;
-	win_cx    = c->geom.x + c->geom.width  / 2;
-	win_cy    = c->geom.y + c->geom.height / 2;
-
-	dx = screen_cx - win_cx;
-	dy = screen_cy - win_cy;
-
-	if (dx == 0 && dy == 0)
-		return;
-	wl_list_for_each(tmp, &clients, link) {
-		if (!VISIBLEON(tmp, m))
-			continue;
-		tmp->geom.x += dx;
-		tmp->geom.y += dy;
-	}
-
-	m->canvas[tagidx].cx += dx;
-	m->canvas[tagidx].cy += dy;
-
-	zoom_apply(m);
+	if (c && c->mon)
+		glidetoclient(c->mon, c);
 }
 
 double
