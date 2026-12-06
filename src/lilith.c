@@ -247,6 +247,9 @@ struct Monitor {
 	double zoom_start_scale;
 	double zoom_start_pan_x, zoom_start_pan_y;
 	int zoom_popups_dirty;
+	double zoom_client_scale; /* zoom factor clients were last asked to render at */
+	double zoom_settle_pending; /* zoom factor the settle timer was armed for, 0 = idle */
+	struct wl_event_source *zoom_settle;
 	double pan_off_x, pan_off_y;
 	double pan_from_x, pan_from_y;
 	uint64_t pan_start_ms;
@@ -476,6 +479,8 @@ static void zoomreset(const Arg *arg);
 static void zoomfit(const Arg *arg);
 static void zoom_apply(Monitor *m);
 static void zoom_update_scene_client(Client *c);
+static void zoom_notify_client(Client *c);
+static int zoom_settle_cb(void *data);
 static void zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data);
 static void zoom_frame(Monitor *m);
 static double bezier_ease(const char *spec, double t);
@@ -684,7 +689,16 @@ static struct wlr_scene_rect *spawnregion_border[8] = {NULL, NULL, NULL, NULL, N
 #endif
 
 #ifndef zoomnearest
-#define zoomnearest 1
+#define zoomnearest 0
+#endif
+#ifndef zoomclientscale
+#define zoomclientscale 1
+#endif
+#ifndef zoomclientscalemin
+#define zoomclientscalemin 0.25
+#endif
+#ifndef zoomsettlems
+#define zoomsettlems 120
 #endif
 
 /* Focus glide (focusdir, focusstackcenter): the canvas pans so the newly
@@ -1074,6 +1088,8 @@ cleanupmon(struct wl_listener *listener, void *data)
 	}
 
 	closeanim_flush(m);
+	if (m->zoom_settle)
+		wl_event_source_remove(m->zoom_settle);
 	wl_list_remove(&m->destroy.link);
 	wl_list_remove(&m->frame.link);
 	wl_list_remove(&m->link);
@@ -1218,9 +1234,8 @@ commitnotify(struct wl_listener *listener, void *data)
 
 	if (c->surface.xdg->initial_commit) {
 		applyrules(c);
-		if (c->mon) {
-			client_set_scale(client_surface(c), c->mon->wlr_output->scale);
-		}
+		if (c->mon)
+			zoom_notify_client(c);
 		setmon(c, NULL, 0);
 
 		wlr_xdg_toplevel_set_wm_capabilities(c->surface.xdg->toplevel,
@@ -1491,6 +1506,8 @@ createmon(struct wl_listener *listener, void *data)
 		m->zoom_start_pan_x = 0.0;
 		m->zoom_start_pan_y = 0.0;
 		m->zoom_popups_dirty = 0;
+		m->zoom_client_scale = 1.0;
+		m->zoom_settle = wl_event_loop_add_timer(event_loop, zoom_settle_cb, m);
 	}
 	wlr_output_state_set_mode(&state, wlr_output_preferred_mode(wlr_output));
 
@@ -3544,6 +3561,7 @@ setfullscreen(Client *c, int fullscreen)
 		c->obw = fullscreen ? 0 : outerborderpx;
 
 	client_set_fullscreen(c, fullscreen);
+	zoom_notify_client(c);
 	wlr_scene_node_reparent(&c->scene->node, layers[c->isfullscreen
 			? LyrFS : c->isfloating ? LyrFloat : LyrTile]);
 
@@ -5696,6 +5714,200 @@ popup_zoom_commit(struct wl_listener *listener, void *data)
 		(int)llround(py * s));
 }
 
+/*
+ * Zoom-aware client rendering.
+ *
+ * Zooming scales each window's buffer in the scene graph.  Shrinking a
+ * 1x text buffer throws pixels away, so terminal text breaks up.  Once a
+ * zoom level has settled we instead ask clients to render at
+ * output_scale * zoom through wp_fractional_scale_v1 (foot, GTK4, Qt6,
+ * Chromium...).  Their logical size on the canvas does not change; they
+ * just hand us a buffer that is already the size it is shown at, which
+ * the scene then draws 1:1.  Clients without fractional-scale support
+ * keep rendering at 1x and keep being scaled (bilinear) as before.
+ * Popups are drawn at their logical size, so they keep the output scale.
+ */
+typedef struct {
+	struct wlr_addon addon;
+	struct wl_listener outputs_update;
+	struct wlr_scene_buffer *buf;
+} ZoomBufHook;
+
+static double
+zoom_client_factor(Monitor *m)
+{
+	double z = m->zoom_scale;
+
+	if (!zoomclientscale)
+		return 1.0;
+	z = MIN(1.0, MAX((double)zoomclientscalemin, z));
+	/* wp_fractional_scale_v1 works in 1/120 steps */
+	z = round(z * 120.0) / 120.0;
+	return fabs(z - 1.0) < 1e-6 ? 1.0 : z;
+}
+
+static double
+client_render_scale(Client *c)
+{
+	if (!c->mon)
+		return 1.0;
+	if (c->isfullscreen || client_is_x11(c))
+		return c->mon->wlr_output->scale;
+	return c->mon->wlr_output->scale * c->mon->zoom_client_scale;
+}
+
+static void
+zoom_notify_surface(struct wlr_surface *s, int sx, int sy, void *data)
+{
+	(void)sx; (void)sy;
+	client_set_scale(s, *(float *)data);
+}
+
+void
+zoom_notify_client(Client *c)
+{
+	float scale;
+
+	if (!c->mon || client_is_x11(c))
+		return;
+	scale = (float)client_render_scale(c);
+	/* the toplevel and its subsurfaces, not its popups */
+	wlr_surface_for_each_surface(client_surface(c), zoom_notify_surface, &scale);
+}
+
+int
+zoom_settle_cb(void *data)
+{
+	Monitor *m = data;
+	double z;
+	Client *c;
+
+	if (m->zoom_anim_t < 1.0) {
+		wl_event_source_timer_update(m->zoom_settle, zoomsettlems);
+		return 0;
+	}
+	m->zoom_settle_pending = 0.0;
+	z = zoom_client_factor(m);
+	if (z == m->zoom_client_scale)
+		return 0;
+	m->zoom_client_scale = z;
+	wl_list_for_each(c, &clients, link) {
+		if (c->mon == m)
+			zoom_notify_client(c);
+	}
+	return 0;
+}
+
+static void
+zoom_schedule_settle(Monitor *m)
+{
+	/* Re-armed whenever the zoom moves (each step, each animation frame):
+	 * fires once it has been still for zoomsettlems, so clients re-render
+	 * once per zoom gesture rather than once per frame.  zoom_apply() also
+	 * runs for things that leave the zoom alone, which must not keep
+	 * pushing the timer back. */
+	double z = zoom_client_factor(m);
+
+	if (!m->zoom_settle || (z == m->zoom_client_scale && !m->zoom_settle_pending)
+			|| (m->zoom_scale == m->zoom_settle_pending && m->zoom_anim_t >= 1.0))
+		return;
+	m->zoom_settle_pending = m->zoom_scale;
+	wl_event_source_timer_update(m->zoom_settle, zoomsettlems);
+}
+
+/* Stand-in for wlr_scene_surface's outputs_update handler, which tells
+ * the surface the scale of the output it is on whenever its buffer enters
+ * or leaves an output (e.g. a window scrolling into view).  Same thing,
+ * times the zoom factor. */
+static void
+zoom_buf_outputs_update(struct wl_listener *listener, void *data)
+{
+	ZoomBufHook *hook = wl_container_of(listener, hook, outputs_update);
+	struct wlr_scene_buffer *buf = hook->buf;
+	struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(buf);
+	struct wlr_scene_output *po = buf->primary_output;
+	Client *c = NULL;
+	double scale;
+
+	if (!ss || !po)
+		return;
+	scale = po->output->scale;
+	if (toplevel_from_wlr_surface(ss->surface, &c, NULL) >= 0 && c && c->mon
+			&& !c->isfullscreen && !client_is_x11(c)
+			&& wlr_surface_get_root_surface(ss->surface) == client_surface(c))
+		scale *= c->mon->zoom_client_scale;
+	client_set_scale(ss->surface, (float)scale);
+	wlr_surface_set_preferred_buffer_transform(ss->surface, po->output->transform);
+}
+
+static void
+zoom_buf_hook_destroy(struct wlr_addon *addon)
+{
+	ZoomBufHook *hook = wl_container_of(addon, hook, addon);
+	wl_list_remove(&hook->outputs_update.link);
+	wlr_addon_finish(&hook->addon);
+	free(hook);
+}
+
+static const struct wlr_addon_interface zoom_buf_hook_impl = {
+	.name = "lilith_zoom_buf_hook",
+	.destroy = zoom_buf_hook_destroy,
+};
+
+static void
+zoom_buf_hook(struct wlr_scene_buffer *buf)
+{
+	ZoomBufHook *hook;
+	struct wlr_scene_surface *ss;
+
+	if (wlr_addon_find(&buf->node.addons, buf, &zoom_buf_hook_impl))
+		return;
+	ss = wlr_scene_surface_try_from_buffer(buf);
+	hook = ecalloc(1, sizeof(*hook));
+	hook->buf = buf;
+	wlr_addon_init(&hook->addon, &buf->node.addons, buf, &zoom_buf_hook_impl);
+	/* Take over from wlr_scene's own handler instead of running after it:
+	 * otherwise the client is told 1x, then the zoomed scale, and may
+	 * render twice each time a window comes into view.  Re-initialising
+	 * the link keeps wlr_scene's wl_list_remove() on teardown safe. */
+	if (ss) {
+		wl_list_remove(&ss->WLR_PRIVATE.outputs_update.link);
+		wl_list_init(&ss->WLR_PRIVATE.outputs_update.link);
+	}
+	hook->outputs_update.notify = zoom_buf_outputs_update;
+	wl_signal_add(&buf->events.outputs_update, &hook->outputs_update);
+	/* wlr_scene may already have sent the plain output scale */
+	zoom_buf_outputs_update(&hook->outputs_update, NULL);
+}
+
+/* If surf's buffer was rendered for the zoom-aware scale, return in
+ * (*w, *h) the scene size that shows it 1:1. */
+static int
+zoom_native_size(Client *c, struct wlr_surface *surf, int *w, int *h)
+{
+	double n, oscale = c->mon->wlr_output->scale;
+	int bw, bh, lw, lh;
+
+	if (c->mon->zoom_client_scale == 1.0 || c->isfullscreen || client_is_x11(c))
+		return 0;
+	if (!surf->current.viewport.has_dst || surf->current.viewport.has_src)
+		return 0;
+	lw = surf->current.viewport.dst_width;
+	lh = surf->current.viewport.dst_height;
+	bw = surf->current.buffer_width;
+	bh = surf->current.buffer_height;
+	if (surf->current.transform & WL_OUTPUT_TRANSFORM_90) {
+		int t = bw; bw = bh; bh = t;
+	}
+	n = client_render_scale(c);
+	if (lw <= 0 || lh <= 0 || bw <= 0 || bh <= 0
+			|| fabs((double)bw - lw * n) > 2.0 || fabs((double)bh - lh * n) > 2.0)
+		return 0;
+	*w = MAX(1, (int)llround(bw / oscale));
+	*h = MAX(1, (int)llround(bh / oscale));
+	return 1;
+}
+
 void
 zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 {
@@ -5726,6 +5938,15 @@ zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 	}
 
 	ss = wlr_scene_surface_try_from_buffer(buf);
+	if (ss && wlr_surface_get_root_surface(ss->surface) == client_surface(c)
+			&& !client_is_x11(c)) {
+		zoom_buf_hook(buf);
+		/* rendered for this zoom already: show it 1:1, no resampling */
+		if (zoom_native_size(c, ss->surface, &lw, &lh)) {
+			wlr_scene_buffer_set_dest_size(buf, lw, lh);
+			return;
+		}
+	}
 	if (ss && (surf = ss->surface)) {
 		if (surf->current.viewport.has_dst) {
 			lw = surf->current.viewport.dst_width;
@@ -5770,7 +5991,7 @@ zoom_update_scene_client(Client *c)
 {
 	Monitor *m = c->mon;
 	double s;
-	int gw, gh, w, h, ib, ob, ib_s, ob_s, bw_pos;
+	int gw, gh, w, h, ib, ob, ib_s, ob_s, bw_pos, nw, nh;
 
 	if (!m || !client_surface(c)->mapped)
 		return;
@@ -5808,6 +6029,13 @@ zoom_update_scene_client(Client *c)
 	bw_pos = (int)llround((double)c->bw * s);
 	ib_s   = (int)llround((double)ib * s);
 	ob_s   = (int)llround((double)ob * s);
+	/* A client rendering at the zoom-aware scale may be a pixel or two
+	 * off the nominal zoomed size; fit the borders to its buffer rather
+	 * than resample the buffer to the borders. */
+	if (fabs(s - 1.0) >= 1e-9 && zoom_native_size(c, client_surface(c), &nw, &nh)) {
+		gw = nw + 2 * bw_pos;
+		gh = nh + 2 * bw_pos;
+	}
 
 	wlr_scene_node_set_position(&c->scene->node,
 			(int)llround(((double)c->geom.x + m->pan_off_x) * s + m->zoom_pan_x + m->tag_off_x),
@@ -5842,6 +6070,7 @@ zoom_apply(Monitor *m)
 	PopupZoomData *pzd;
 
 	wallpaper_update(m);
+	zoom_schedule_settle(m);
 
 	wl_list_for_each(c, &clients, link) {
 		if (c->mon == m && client_surface(c)->mapped)
