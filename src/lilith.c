@@ -165,6 +165,13 @@ typedef struct {
 	int fillmax;
 	struct wlr_box fill_prev, fill_geom;
 	unsigned int id; /* stable, for IPC */
+	/* geometry animation: vis is the on-screen box last shown (layout
+	 * coordinates, borders included); while geoanim is set the window is
+	 * drawn between ga_from and its real place, see geoanim_begin() */
+	int geoanim;
+	int ga_bwp;
+	uint64_t ga_start;
+	struct wlr_box vis, ga_from;
 } Client;
 
 typedef struct {
@@ -493,6 +500,9 @@ static uint64_t lilith_monotonic_ms(void);
 static void pan_anim_cancel(Monitor *m);
 static void pan_anim_step(Monitor *m);
 static void closeanim_start(Client *c);
+static void geoanim_begin(Client *c);
+static void geoanim_end(Client *c);
+static void geoanim_step(Monitor *m);
 static void closeanim_step(Monitor *m);
 static void closeanim_flush(Monitor *m);
 static void openanim_reveal(Client *c);
@@ -713,6 +723,21 @@ static struct wlr_scene_rect *spawnregion_border[8] = {NULL, NULL, NULL, NULL, N
 #endif
 #ifndef focusglidebezier
 #define focusglidebezier canvasbezier
+#endif
+
+/* Move/resize animation for programmatic geometry changes (togglefillmax,
+ * fullscreen, keyboard move/resize); interactive drags are never animated. */
+#ifndef animatemove
+#define animatemove 1
+#endif
+#ifndef moveduration
+#define moveduration 0.3
+#endif
+#ifndef movebezier
+#define movebezier ".05,.9,.2,1"
+#endif
+#ifndef animatekeymove
+#define animatekeymove animatemove
 #endif
 
 #include "client.h"
@@ -2306,6 +2331,173 @@ lilith_monotonic_ms(void)
 	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
+/* Geometry animation.  A programmatic move/resize (togglefillmax,
+ * fullscreen, keyboard move/resize) calls geoanim_begin() before changing
+ * c->geom: the window is then drawn on a box interpolated from where it was
+ * on screen to where it now belongs, recomputed every frame so canvas pans
+ * and zoom changes are followed.  Only the scene is touched (node position,
+ * border rects, buffer dest size): the client gets its one configure from
+ * resize() and whatever buffer it has is stretched to the animated box. */
+static int geoanims;
+
+static int
+scene_buffer_natural_size(struct wlr_scene_buffer *buf, int *w, int *h)
+{
+	struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(buf);
+	const struct wlr_surface_state *st;
+
+	if (!ss)
+		return 0;
+	st = &ss->surface->current;
+	*w = st->width;
+	*h = st->height;
+	if (!wlr_box_empty(&ss->WLR_PRIVATE.clip)) {
+		*w = MIN(ss->WLR_PRIVATE.clip.width, *w - ss->WLR_PRIVATE.clip.x);
+		*h = MIN(ss->WLR_PRIVATE.clip.height, *h - ss->WLR_PRIVATE.clip.y);
+	}
+	return *w > 0 && *h > 0;
+}
+
+/* eased progress of c's geometry animation, or 1.0 when there is none */
+static double
+geoanim_ease(Client *c)
+{
+	double t;
+
+	if (!c->geoanim)
+		return 1.0;
+	t = (double)(lilith_monotonic_ms() - c->ga_start) / (moveduration * 1000.0);
+	return t >= 1.0 ? 1.0 : bezier_ease(movebezier, t < 0.0 ? 0.0 : t);
+}
+
+/* The window's content size the buffers were drawn for: the committed
+ * xdg window geometry (the clip is widened to it while animating). */
+static void
+geoanim_content_size(Client *c, int *w, int *h)
+{
+	*w = c->geom.width  - 2 * (int)c->bw;
+	*h = c->geom.height - 2 * (int)c->bw;
+#ifdef XWAYLAND
+	if (client_is_x11(c))
+		goto out;
+#endif
+	if (c->surface.xdg->geometry.width > 0 && c->surface.xdg->geometry.height > 0) {
+		*w = c->surface.xdg->geometry.width;
+		*h = c->surface.xdg->geometry.height;
+	}
+#ifdef XWAYLAND
+out:
+#endif
+	*w = MAX(1, *w);
+	*h = MAX(1, *h);
+}
+
+static void
+geoanim_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
+{
+	Client *c = data;
+	struct wlr_scene_surface *ss;
+	int iw, ih, cw, ch, lw, lh;
+
+	(void)sx; (void)sy;
+	if (!buf->buffer || !(ss = wlr_scene_surface_try_from_buffer(buf)))
+		return;
+	iw = MAX(1, c->vis.width  - 2 * c->ga_bwp);
+	ih = MAX(1, c->vis.height - 2 * c->ga_bwp);
+	wlr_scene_buffer_set_filter_mode(buf, WLR_SCALE_FILTER_BILINEAR);
+	if (ss->surface == client_surface(c)) {
+		wlr_scene_buffer_set_dest_size(buf, iw, ih);
+		return;
+	}
+	if (!scene_buffer_natural_size(buf, &lw, &lh))
+		return;
+	geoanim_content_size(c, &cw, &ch);
+	wlr_scene_buffer_set_dest_size(buf,
+			MAX(1, (int)llround((double)lw * iw / cw)),
+			MAX(1, (int)llround((double)lh * ih / ch)));
+}
+
+static void
+geoanim_reset_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
+{
+	int w, h;
+
+	(void)sx; (void)sy; (void)data;
+	if (buf->buffer && scene_buffer_natural_size(buf, &w, &h))
+		wlr_scene_buffer_set_dest_size(buf, w, h);
+}
+
+static void
+geoanim_set_clip(Client *c)
+{
+	struct wlr_box clip;
+
+	client_get_clip(c, &clip);
+#ifdef XWAYLAND
+	if (!client_is_x11(c))
+#endif
+	if (c->geoanim && c->surface.xdg->geometry.width > 0
+			&& c->surface.xdg->geometry.height > 0) {
+		/* show the whole committed buffer, stretched, rather than
+		 * cropping an old larger buffer to the new size */
+		clip.width  = MAX(clip.width,  c->surface.xdg->geometry.width);
+		clip.height = MAX(clip.height, c->surface.xdg->geometry.height);
+	}
+	wlr_scene_subsurface_tree_set_clip(&c->scene_surface->node, &clip);
+}
+
+void
+geoanim_begin(Client *c)
+{
+	if (!animatemove || moveduration <= 0.0 || !c->mon || c->mon->asleep
+			|| c->opening || !c->scene || !c->scene->node.enabled
+			|| c->vis.width <= 0 || c->vis.height <= 0
+			|| !client_surface(c)->mapped)
+		return;
+	if (!c->geoanim)
+		geoanims++;
+	c->ga_from = c->vis;
+	c->ga_start = lilith_monotonic_ms();
+	c->geoanim = 1;
+	wlr_output_schedule_frame(c->mon->wlr_output);
+}
+
+void
+geoanim_end(Client *c)
+{
+	if (!c->geoanim)
+		return;
+	c->geoanim = 0;
+	geoanims--;
+	if (!c->mon || !client_surface(c)->mapped)
+		return;
+	geoanim_set_clip(c);
+	wlr_scene_node_for_each_buffer(&c->scene_surface->node, geoanim_reset_buffers, NULL);
+	zoom_update_scene_client(c);
+}
+
+void
+geoanim_step(Monitor *m)
+{
+	Client *c;
+	int busy = 0;
+
+	if (!geoanims)
+		return;
+	wl_list_for_each(c, &clients, link) {
+		if (!c->geoanim || c->mon != m)
+			continue;
+		if (geoanim_ease(c) >= 1.0) {
+			geoanim_end(c);
+			continue;
+		}
+		zoom_update_scene_client(c);
+		busy = 1;
+	}
+	if (busy)
+		wlr_output_schedule_frame(m->wlr_output);
+}
+
 typedef struct {
 	struct wlr_scene_node *node;
 	int type;
@@ -3192,6 +3384,7 @@ moveresize(const Arg *arg)
 		return;
 
 	setfloating(grabc, 1);
+	geoanim_end(grabc);
 	resize_snap_x_target = 0;
 	resize_snap_y_target = 0;
 	switch (cursor_mode = arg->ui) {
@@ -3393,6 +3586,7 @@ rendermon(struct wl_listener *listener, void *data)
 	wallpaper_fade_step(m);
 
 	closeanim_step(m);
+	geoanim_step(m);
 
 	tagslide_step(m);
 
@@ -3456,7 +3650,6 @@ void
 resize(Client *c, struct wlr_box geo, int interact)
 {
 	struct wlr_box *bbox;
-	struct wlr_box clip;
 
 	if (!c->mon || !client_surface(c)->mapped)
 		return;
@@ -3485,8 +3678,7 @@ resize(Client *c, struct wlr_box geo, int interact)
 
 	c->resize = client_set_size(c, c->geom.width - 2 * c->bw,
 			c->geom.height - 2 * c->bw);
-	client_get_clip(c, &clip);
-	wlr_scene_subsurface_tree_set_clip(&c->scene_surface->node, &clip);
+	geoanim_set_clip(c);
 }
 
 void
@@ -3568,11 +3760,15 @@ setfloating(Client *c, int floating)
 void
 setfullscreen(Client *c, int fullscreen)
 {
+	int was = c->isfullscreen;
+
 	if (c->isfakefullscreen)
 		return;
 	c->isfullscreen = fullscreen;
 	if (!c->mon || !client_surface(c)->mapped)
 		return;
+	if (!was != !fullscreen)
+		geoanim_begin(c);
 
 		c->bw = fullscreen ? 0 : (innerborderpx + outerborderpx);
 		c->ibw = fullscreen ? 0 : innerborderpx;
@@ -4402,6 +4598,7 @@ fillmax_toggle(Client *c)
 		geo.width  = MAX(minsz, geo.width);
 		geo.height = MAX(minsz, geo.height);
 		fillmax_clear(c);
+		geoanim_begin(c);
 		resize(c, geo, 0);
 		return;
 	}
@@ -4433,6 +4630,7 @@ fillmax_toggle(Client *c)
 	c->fill_prev.x -= m->canvas[t].cx;
 	c->fill_prev.y -= m->canvas[t].cy;
 	c->fillmax = 0;
+	geoanim_begin(c);
 	resize(c, geo, 0);
 	c->fill_geom = c->geom;
 	c->fill_geom.x -= m->canvas[t].cx;
@@ -4685,6 +4883,11 @@ unmapnotify(struct wl_listener *listener, void *data)
 {
 	Client *c = wl_container_of(listener, c, unmap);
 	c->inertia = 0;
+	if (c->geoanim) {
+		c->geoanim = 0;
+		geoanims--;
+	}
+	c->vis.width = c->vis.height = 0;
 	if (c == grabc) {
 		cursor_mode = CurNormal;
 		grabc = NULL;
@@ -5190,6 +5393,8 @@ movewinbykeys(const Arg *arg)
 	case 3: geo.y += WINMOVE_STEP_PX; break;
 	default: return;
 	}
+	if (animatekeymove)
+		geoanim_begin(c);
 	resize(c, geo, 1);
 }
 
@@ -5215,6 +5420,8 @@ resizewinbykeys(const Arg *arg)
 	case 3: geo.height += WINRESIZE_STEP_PX; break;
 	default: return;
 	}
+	if (animatekeymove)
+		geoanim_begin(c);
 	resize(c, geo, 1);
 }
 
@@ -6009,8 +6216,8 @@ void
 zoom_update_scene_client(Client *c)
 {
 	Monitor *m = c->mon;
-	double s;
-	int gw, gh, w, h, ib, ob, ib_s, ob_s, bw_pos, nw, nh;
+	double s, e;
+	int x, y, gw, gh, w, h, ib, ob, ib_s, ob_s, bw_pos, nw, nh;
 
 	if (!m || !client_surface(c)->mapped)
 		return;
@@ -6022,52 +6229,52 @@ zoom_update_scene_client(Client *c)
 	ob = c->obw;
 
 	if (c->isfullscreen) {
-		wlr_scene_node_set_position(&c->scene->node, c->geom.x, c->geom.y);
-		wlr_scene_node_set_position(&c->scene_surface->node, c->bw, c->bw);
-		wlr_scene_rect_set_size(c->inner_border[0], MAX(1, w - 2*ob), MAX(1, ib));
-		wlr_scene_node_set_position(&c->inner_border[0]->node, ob, ob);
-		wlr_scene_rect_set_size(c->inner_border[1], MAX(1, w - 2*ob), MAX(1, ib));
-		wlr_scene_node_set_position(&c->inner_border[1]->node, ob, MAX(0, h - ob - ib));
-		wlr_scene_rect_set_size(c->inner_border[2], MAX(1, ib), MAX(1, h - 2*ob));
-		wlr_scene_node_set_position(&c->inner_border[2]->node, ob, ob);
-		wlr_scene_rect_set_size(c->inner_border[3], MAX(1, ib), MAX(1, h - 2*ob));
-		wlr_scene_node_set_position(&c->inner_border[3]->node, MAX(0, w - ob - ib), ob);
-		wlr_scene_rect_set_size(c->outer_border[0], MAX(1, w), MAX(1, ob));
-		wlr_scene_node_set_position(&c->outer_border[0]->node, 0, 0);
-		wlr_scene_rect_set_size(c->outer_border[1], MAX(1, w), MAX(1, ob));
-		wlr_scene_node_set_position(&c->outer_border[1]->node, 0, MAX(0, h - ob));
-		wlr_scene_rect_set_size(c->outer_border[2], MAX(1, ob), MAX(1, h - 2*ob));
-		wlr_scene_node_set_position(&c->outer_border[2]->node, 0, ob);
-		wlr_scene_rect_set_size(c->outer_border[3], MAX(1, ob), MAX(1, h - 2*ob));
-		wlr_scene_node_set_position(&c->outer_border[3]->node, MAX(0, w - ob), ob);
-		return;
+		/* fullscreen windows ignore the canvas pan and zoom */
+		x = c->geom.x;
+		y = c->geom.y;
+		gw = MAX(1, w);
+		gh = MAX(1, h);
+		bw_pos = c->bw;
+		ib_s = ib;
+		ob_s = ob;
+	} else {
+		gw     = MAX(1, (int)llround((double)w  * s));
+		gh     = MAX(1, (int)llround((double)h  * s));
+		bw_pos = (int)llround((double)c->bw * s);
+		ib_s   = (int)llround((double)ib * s);
+		ob_s   = (int)llround((double)ob * s);
+		/* A client rendering at the zoom-aware scale may be a pixel or two
+		 * off the nominal zoomed size; fit the borders to its buffer rather
+		 * than resample the buffer to the borders. */
+		if (fabs(s - 1.0) >= 1e-9 && zoom_native_size(c, client_surface(c), &nw, &nh)) {
+			gw = nw + 2 * bw_pos;
+			gh = nh + 2 * bw_pos;
+		}
+		x = (int)llround(((double)c->geom.x + m->pan_off_x) * s + m->zoom_pan_x + m->tag_off_x);
+		y = (int)llround(((double)c->geom.y + m->pan_off_y) * s + m->zoom_pan_y);
 	}
 
-	gw     = MAX(1, (int)llround((double)w  * s));
-	gh     = MAX(1, (int)llround((double)h  * s));
-	bw_pos = (int)llround((double)c->bw * s);
-	ib_s   = (int)llround((double)ib * s);
-	ob_s   = (int)llround((double)ob * s);
-	/* A client rendering at the zoom-aware scale may be a pixel or two
-	 * off the nominal zoomed size; fit the borders to its buffer rather
-	 * than resample the buffer to the borders. */
-	if (fabs(s - 1.0) >= 1e-9 && zoom_native_size(c, client_surface(c), &nw, &nh)) {
-		gw = nw + 2 * bw_pos;
-		gh = nh + 2 * bw_pos;
+	/* geometry animation: draw between where the window was and here */
+	e = geoanim_ease(c);
+	if (e < 1.0) {
+		x  = c->ga_from.x + (int)llround((x - c->ga_from.x) * e);
+		y  = c->ga_from.y + (int)llround((y - c->ga_from.y) * e);
+		gw = MAX(1 + 2 * bw_pos, c->ga_from.width  + (int)llround((gw - c->ga_from.width)  * e));
+		gh = MAX(1 + 2 * bw_pos, c->ga_from.height + (int)llround((gh - c->ga_from.height) * e));
 	}
+	c->vis = (struct wlr_box){ x, y, gw, gh };
+	c->ga_bwp = bw_pos;
 
-	wlr_scene_node_set_position(&c->scene->node,
-			(int)llround(((double)c->geom.x + m->pan_off_x) * s + m->zoom_pan_x + m->tag_off_x),
-			(int)llround(((double)c->geom.y + m->pan_off_y) * s + m->zoom_pan_y));
+	wlr_scene_node_set_position(&c->scene->node, x, y);
 	wlr_scene_node_set_position(&c->scene_surface->node, bw_pos, bw_pos);
 
 	wlr_scene_rect_set_size(c->inner_border[0], MAX(0, gw - 2*ob_s), ib_s);
 	wlr_scene_node_set_position(&c->inner_border[0]->node, ob_s, ob_s);
-	wlr_scene_rect_set_size(c->inner_border[1], MAX(1, gw - 2*ob_s), ib_s);
+	wlr_scene_rect_set_size(c->inner_border[1], MAX(0, gw - 2*ob_s), ib_s);
 	wlr_scene_node_set_position(&c->inner_border[1]->node, ob_s, MAX(0, gh - ob_s - ib_s));
 	wlr_scene_rect_set_size(c->inner_border[2], ib_s, MAX(0, gh - 2*ob_s));
 	wlr_scene_node_set_position(&c->inner_border[2]->node, ob_s, ob_s);
-	wlr_scene_rect_set_size(c->inner_border[3], ib_s, MAX(1, gh - 2*ob_s));
+	wlr_scene_rect_set_size(c->inner_border[3], ib_s, MAX(0, gh - 2*ob_s));
 	wlr_scene_node_set_position(&c->inner_border[3]->node, MAX(0, gw - ob_s - ib_s), ob_s);
 	wlr_scene_rect_set_size(c->outer_border[0], gw, ob_s);
 	wlr_scene_node_set_position(&c->outer_border[0]->node, 0, 0);
@@ -6075,10 +6282,12 @@ zoom_update_scene_client(Client *c)
 	wlr_scene_node_set_position(&c->outer_border[1]->node, 0, MAX(0, gh - ob_s));
 	wlr_scene_rect_set_size(c->outer_border[2], ob_s, MAX(0, gh - 2*ob_s));
 	wlr_scene_node_set_position(&c->outer_border[2]->node, 0, ob_s);
-	wlr_scene_rect_set_size(c->outer_border[3], ob_s, MAX(1, gh - 2*ob_s));
+	wlr_scene_rect_set_size(c->outer_border[3], ob_s, MAX(0, gh - 2*ob_s));
 	wlr_scene_node_set_position(&c->outer_border[3]->node, MAX(0, gw - ob_s), ob_s);
 
-	if (fabs(s - 1.0) >= 1e-9)
+	if (e < 1.0)
+		wlr_scene_node_for_each_buffer(&c->scene_surface->node, geoanim_scale_buffers, c);
+	else if (fabs(s - 1.0) >= 1e-9 && !c->isfullscreen)
 		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
 }
 
