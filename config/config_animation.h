@@ -60,6 +60,7 @@
 #define openbezier    ".28,.67,.28,1.04"  /* easing curve */
 #define openscale     0.8  /* starting size relative to the final size */
 #define openalpha     0.0  /* starting opacity (0.0 = fully transparent) */
+#define openalphaend  0.0  /* fraction of openduration after which the window is fully opaque (linear fade); 0 = fade follows openbezier */
 
 /* --- Canvas zoom --- */
 #define ZOOMMIN 0.3  /* smallest allowed zoom factor (0.3 = 30%); also used to warn when the wallpaper is too small */

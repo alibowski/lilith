@@ -51,6 +51,9 @@ static char bar_status[512];
 static int bar_status_stdin;
 static struct wl_event_source *bar_stdin_src, *bar_clock_src, *bar_sys_src, *bar_kick_src;
 static Monitor *bar_hover;
+/* The font and the status/clock polling are only set up once a bar is
+ * shown, and the polling pauses while every bar is hidden. */
+static int bar_font_failed, bar_polling;
 
 static char bar_modtxt[BarModCount][BAR_TXT];
 static int bar_modsch[BarModCount];
@@ -1054,6 +1057,16 @@ bar_draw(Monitor *m)
 		wlr_output_schedule_frame(m->wlr_output);
 }
 
+static int
+bar_shown(void)
+{
+	Monitor *m;
+	wl_list_for_each(m, &mons, link)
+		if (m->showbar)
+			return 1;
+	return 0;
+}
+
 static void
 bar_draw_all(void)
 {
@@ -1140,9 +1153,13 @@ bar_hanim_step(Monitor *m)
 		wlr_output_schedule_frame(m->wlr_output);
 	} else if (!m->bar_vis && m->bar_scene) {
 		wlr_scene_node_set_enabled(&m->bar_scene->node, 0);
+		wlr_scene_buffer_set_buffer(m->bar_scene, NULL);
+		bar_pool_reset(m);
 		m->bar_area = (struct wlr_box){0};
 	}
 }
+
+static void bar_wake(void);
 
 static void
 bar_mon_create(Monitor *m)
@@ -1177,6 +1194,8 @@ bar_mon_layout(Monitor *m)
 
 	if (!m->bar_scene)
 		return;
+	if (m->showbar)
+		bar_wake();
 	ok = bar_font && m->wlr_output->enabled && m->m.width > 0;
 	if (ok) {
 		span = horiz ? m->m.width - barmargin[1] - barmargin[3]
@@ -1189,6 +1208,8 @@ bar_mon_layout(Monitor *m)
 		m->bar_hanim_on = 0;
 		m->bar_prog = m->showbar ? 1.0 : 0.0;
 		wlr_scene_node_set_enabled(&m->bar_scene->node, 0);
+		wlr_scene_buffer_set_buffer(m->bar_scene, NULL);
+		bar_pool_reset(m);
 		m->bar_area = (struct wlr_box){0};
 		return;
 	}
@@ -1320,6 +1341,8 @@ togglebar(const Arg *arg)
 	if (!selmon)
 		return;
 	selmon->showbar = !selmon->showbar;
+	if (selmon->showbar)
+		bar_wake();
 	bar_hanim_start(selmon);
 	bar_relayout(selmon);
 }
@@ -1673,6 +1696,10 @@ bar_sys_tick(void *data)
 	static int volacc;
 	int iv = barsysinterval > 0 ? barsysinterval : 2000;
 
+	if (!bar_shown()) {
+		bar_polling = 0; /* re-armed by bar_wake() */
+		return 0;
+	}
 	if (bar_sys_update())
 		bar_draw_all();
 	if (bar_modused[BarModVolume] && (volacc += iv) >= barvolinterval) {
@@ -1686,6 +1713,8 @@ bar_sys_tick(void *data)
 static int
 bar_kick_tick(void *data)
 {
+	if (!bar_polling)
+		return 0;
 	if (bar_modused[BarModBrightness] && bar_upd_bri())
 		bar_draw_all();
 	if (bar_modused[BarModVolume])
@@ -1826,8 +1855,12 @@ bar_clock_tick(void *data)
 	struct tm tm;
 	int ms;
 
-	if (bar_status_stdin || !bar_clock_src)
+	if (bar_status_stdin || !bar_clock_src || !bar_polling)
 		return 0;
+	if (!bar_shown()) {
+		bar_polling = 0; /* re-armed by bar_wake() */
+		return 0;
+	}
 	localtime_r(&t, &tm);
 	if (!strftime(buf, sizeof(buf), barclockfmt, &tm))
 		buf[0] = '\0';
@@ -1841,36 +1874,62 @@ bar_clock_tick(void *data)
 	return 0;
 }
 
-static void
-bar_init(void)
+static int
+bar_font_load(void)
 {
 	int i;
 
+	if (bar_font || bar_font_failed)
+		return bar_font != NULL;
+	bar_font_failed = 1;
 	if (!fcft_init(FCFT_LOG_COLORIZE_NEVER, false, FCFT_LOG_CLASS_ERROR)) {
 		fprintf(stderr, "lilith: bar: fcft_init failed, bar disabled\n");
-		return;
+		return 0;
 	}
 	bar_font = fcft_from_name(LENGTH(barfonts), barfonts, NULL);
 	if (!bar_font) {
 		fprintf(stderr, "lilith: bar: can't load font '%s', bar disabled\n", barfonts[0]);
 		fcft_fini();
-		return;
+		return 0;
 	}
+	bar_font_failed = 0;
 	bar_lrpad = barlrpad > 0 ? barlrpad : bar_font->height;
 	for (i = 0; i < TAGCOUNT; i++) {
 		const char *txt = bartags[i] ? bartags[i] : "";
 		bar_maxtagw = bar_imax(bar_maxtagw, bar_textw(txt, strlen(txt)));
 	}
+	return 1;
+}
+
+/* A bar is about to be shown: load the font on first use and resume the
+ * clock and status polling. */
+static void
+bar_wake(void)
+{
+	if (!bar_font_load() || bar_polling)
+		return;
+	bar_polling = 1;
+	if (bar_clock_src)
+		bar_clock_tick(NULL);
+	bar_sys_update();
+	if (bar_modused[BarModVolume])
+		bar_vol_start();
+	if (bar_sys_src)
+		wl_event_source_timer_update(bar_sys_src, barsysinterval > 0 ? barsysinterval : 2000);
+}
+
+static void
+bar_init(void)
+{
+	int i;
 
 	if (barstatusstdin && !isatty(STDIN_FILENO)) {
 		fd_set_nonblock(STDIN_FILENO);
 		bar_stdin_src = wl_event_loop_add_fd(event_loop, STDIN_FILENO,
 				WL_EVENT_READABLE, bar_stdin_cb, NULL);
 	}
-	if (barclockfmt && barclockfmt[0]) {
+	if (barclockfmt && barclockfmt[0])
 		bar_clock_src = wl_event_loop_add_timer(event_loop, bar_clock_tick, NULL);
-		bar_clock_tick(NULL);
-	}
 
 	for (i = 0; i < (int)LENGTH(barorder); i++)
 		if (barorder[i] >= 0 && barorder[i] < BarModCount)
@@ -1881,15 +1940,10 @@ bar_init(void)
 		bar_bl_find();
 	if (bar_modused[BarModTemp])
 		bar_temp_find();
-	bar_sys_update();
-	if (bar_modused[BarModVolume])
-		bar_vol_start();
 	if (bar_modused[BarModCpu] || bar_modused[BarModRam] || bar_modused[BarModTemp]
 			|| bar_modused[BarModBattery] || bar_modused[BarModBrightness]
-			|| bar_modused[BarModVolume]) {
+			|| bar_modused[BarModVolume])
 		bar_sys_src = wl_event_loop_add_timer(event_loop, bar_sys_tick, NULL);
-		wl_event_source_timer_update(bar_sys_src, barsysinterval > 0 ? barsysinterval : 2000);
-	}
 	if (bar_modused[BarModBrightness] || bar_modused[BarModVolume])
 		bar_kick_src = wl_event_loop_add_timer(event_loop, bar_kick_tick, NULL);
 	if (kb_group)

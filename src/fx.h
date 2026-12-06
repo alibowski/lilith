@@ -31,11 +31,11 @@
 #ifndef windowshadow_offset_y
 #define windowshadow_offset_y 6
 #endif
-#ifndef blur
-#define blur 0  /* 1 = frosted glass behind translucent windows and blur_layer_namespaces */
+#ifndef blur_enable
+#define blur_enable 0  /* 1 = frosted glass behind translucent windows and blur_layer_namespaces */
 #endif
 #ifndef blur_windows
-#define blur_windows 1  /* blur behind translucent windows (needs blur) */
+#define blur_windows 1  /* blur behind translucent windows (needs blur_enable) */
 #endif
 #ifndef blur_passes
 #define blur_passes 3  /* dual-kawase passes; strength grows ~2^passes */
@@ -78,7 +78,7 @@ fx_namespace_blurred(const char *ns)
 	const char *const *p;
 	size_t n;
 
-	if (!blur || !ns)
+	if (!blur_enable || !ns)
 		return 0;
 	for (p = fx_blur_namespaces; *p; p++) {
 		n = strlen(*p);
@@ -93,7 +93,7 @@ fx_namespace_blurred(const char *ns)
 static void
 fx_mon_create(Monitor *m)
 {
-	if (!blur || !blur_optimized)
+	if (!blur_enable || !blur_optimized)
 		return;
 	m->blur_node = wlr_scene_optimized_blur_create(fx_blur_layer, 0, 0);
 	if (m->blur_node)
@@ -243,7 +243,7 @@ fx_client_buffer(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 		return;
 	wlr_scene_buffer_set_corner_radius(buf, d->radius,
 			d->radius ? CORNER_LOCATION_ALL : CORNER_LOCATION_NONE);
-	fx_buffer_set_blur(buf, blur && blur_windows && !d->c->isfullscreen, 0);
+	fx_buffer_set_blur(buf, blur_enable && blur_windows && !d->c->isfullscreen, 0);
 }
 
 static void

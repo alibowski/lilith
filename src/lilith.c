@@ -258,6 +258,10 @@ struct Monitor {
 	double zoom_start_scale;
 	double zoom_start_pan_x, zoom_start_pan_y;
 	int zoom_popups_dirty;
+	/* zoomfit toggle: view to return to on the next zoomfit */
+	int fit_active, fit_tag;
+	double fit_scale, fit_prev_scale, fit_prev_pan_x, fit_prev_pan_y;
+	int fit_dx, fit_dy, fit_cx, fit_cy;
 	double zoom_client_scale; /* zoom factor clients were last asked to render at */
 	double zoom_settle_pending; /* zoom factor the settle timer was armed for, 0 = idle */
 	struct wl_event_source *zoom_settle;
@@ -271,7 +275,12 @@ struct Monitor {
 	uint64_t tag_start_ms;
 	int tag_anim;
 	struct wlr_scene_rect *wp_bg;
-	struct wlr_scene_buffer *wp_img, *wp_old;
+	struct wlr_scene_buffer *wp_img, *wp_old, *wp_blur, *wp_old_blur;
+	struct wlr_scene_tree *wp_wipe;
+	struct wlr_scene_buffer **wp_pieces;
+	int wp_npieces;
+	struct wlr_box wp_gbox[2];   /* old backdrop and image as placed: monitor-local dest */
+	struct wlr_fbox wp_gsrc[2];  /* and source box, for the wipe pieces */
 	int wp_valid, wp_warned;
 	double wp_zoom, wp_scale, wp_tx, wp_ty;
 	struct wlr_box wp_box;
@@ -409,6 +418,7 @@ static void fullscreennotify(struct wl_listener *listener, void *data);
 static void gpureset(struct wl_listener *listener, void *data);
 static void handlesig(int signo);
 static void inputdevice(struct wl_listener *listener, void *data);
+static void updatecapabilities(void);
 static int keybinding(uint32_t mods, xkb_keysym_t sym);
 static void keypress(struct wl_listener *listener, void *data);
 static void keypressmod(struct wl_listener *listener, void *data);
@@ -471,6 +481,7 @@ static void updatetitle(struct wl_listener *listener, void *data);
 static void urgent(struct wl_listener *listener, void *data);
 static void view(const Arg *arg);
 static void virtualkeyboard(struct wl_listener *listener, void *data);
+static void destroyvirtualkeyboard(struct wl_listener *listener, void *data);
 static void virtualpointer(struct wl_listener *listener, void *data);
 static Monitor *xytomon(double x, double y);
 static void xytonode(double x, double y, struct wlr_surface **psurface,
@@ -512,6 +523,7 @@ static void closeanim_step(Monitor *m);
 static void closeanim_flush(Monitor *m);
 static void openanim_reveal(Client *c);
 static void openanim_start(Client *c);
+static void spawnregion_reveal(const struct wlr_box *geo);
 static void openanim_abort(Client *c);
 static void tagopen_start(Monitor *m);
 static void tagslide_capture(Monitor *m, int dir, uint32_t newtags);
@@ -601,6 +613,7 @@ static struct wlr_session_lock_v1 *cur_lock;
 
 static struct wlr_seat *seat;
 static KeyboardGroup *kb_group;
+static unsigned int nvirtkeyboards;
 static unsigned int cursor_mode;
 static Client *grabc;
 static int grabcx, grabcy;
@@ -722,6 +735,12 @@ static struct wlr_scene_rect *spawnregion_border[8] = {NULL, NULL, NULL, NULL, N
  * focused window ends up centred. Falls back to the canvas pan settings. */
 #ifndef focusglide
 #define focusglide animatecanvas
+#endif
+
+/* Window open: fraction of openduration after which the window is fully
+ * opaque (linear ramp); 0 = opacity follows openbezier like the scale. */
+#ifndef openalphaend
+#define openalphaend 0.0
 #endif
 #ifndef focusglideduration
 #define focusglideduration canvasduration
@@ -2150,6 +2169,7 @@ gpureset(struct wl_listener *listener, void *data)
 
 	wlr_allocator_destroy(old_alloc);
 	wlr_renderer_destroy(old_drw);
+	wallpaper_gpureset();
 }
 
 void
@@ -2166,7 +2186,6 @@ inputdevice(struct wl_listener *listener, void *data)
 {
 	struct wlr_input_device *device = data;
 	struct wlr_tablet_pad *pad = NULL;
-	uint32_t caps;
 
 	switch (device->type) {
 	case WLR_INPUT_DEVICE_KEYBOARD:
@@ -2188,8 +2207,21 @@ inputdevice(struct wl_listener *listener, void *data)
 		break;
 	}
 
-	caps = WL_SEAT_CAPABILITY_POINTER;
-	if (!wl_list_empty(&kb_group->wlr_group->devices))
+	updatecapabilities();
+}
+
+/* We always advertise a pointer (the cursor exists even without a mouse);
+ * a keyboard is advertised as soon as a physical keyboard or a virtual one
+ * (zwp_virtual_keyboard_v1, e.g. wtype) exists. Virtual devices never pass
+ * through inputdevice(), so their handlers call this too: without it a
+ * headless session with only virtual input reports capabilities 0 and
+ * clients never get a wl_pointer/wl_keyboard. */
+void
+updatecapabilities(void)
+{
+	uint32_t caps = WL_SEAT_CAPABILITY_POINTER;
+
+	if (!wl_list_empty(&kb_group->wlr_group->devices) || nvirtkeyboards)
 		caps |= WL_SEAT_CAPABILITY_KEYBOARD;
 	wlr_seat_set_capabilities(seat, caps);
 }
@@ -2932,7 +2964,12 @@ closeanim_step(Monitor *m)
 			k = a->k0 + (1.0 - a->k0) * e;
 			if (k < 0.01)
 				k = 0.01;
-			alpha = a->a0 + (1.0 - a->a0) * e;
+			/* Opacity either follows the easing curve or ramps
+			 * linearly to full at openalphaend of the duration. */
+			if (openalphaend > 0.0)
+				alpha = a->a0 + (1.0 - a->a0) * MIN(1.0, t / openalphaend);
+			else
+				alpha = a->a0 + (1.0 - a->a0) * e;
 			if (alpha < 0.0)
 				alpha = 0.0;
 			if (alpha > 1.0)
@@ -3168,13 +3205,17 @@ mapnotify(struct wl_listener *listener, void *data)
 
 	for (i = 0; i < 4; i++) {
 		c->inner_border[i] = wlr_scene_rect_create(c->scene, 0, 0,
-			c->isurgent ? urgent_inner_border_color : unfocused_inner_border_color);
+			(const float[4]){0});
 		c->inner_border[i]->node.data = c;
 
 		c->outer_border[i] = wlr_scene_rect_create(c->scene, 0, 0,
-			c->isurgent ? urgent_outer_border_color : unfocused_outer_border_color);
+			(const float[4]){0});
 		c->outer_border[i]->node.data = c;
 	}
+	if (c->isurgent)
+		client_set_border_color(c, urgent_inner_border_color, urgent_outer_border_color);
+	else
+		client_set_border_color(c, unfocused_inner_border_color, unfocused_outer_border_color);
 
 	client_set_tiled(c, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
 
@@ -3286,35 +3327,6 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
 	LayerSurface *l = NULL;
 	struct wlr_surface *surface = NULL;
 	struct wlr_pointer_constraint_v1 *constraint;
-
-	xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy);
-
-	if (cursor_mode == CurPressed && !seat->drag
-			&& surface != seat->pointer_state.focused_surface
-			&& toplevel_from_wlr_surface(seat->pointer_state.focused_surface, &w, &l) >= 0) {
-		c = w;
-		surface = seat->pointer_state.focused_surface;
-		if (l) {
-			sx = cursor->x - l->scene->node.x;
-			sy = cursor->y - l->scene->node.y;
-		} else if (w && w->mon && fabs(w->mon->zoom_scale - 1.0) >= 1e-9) {
-			double s = w->mon->zoom_scale;
-			int scene_x = (int)llround((double)w->geom.x * s + w->mon->zoom_pan_x);
-			int scene_y = (int)llround((double)w->geom.y * s + w->mon->zoom_pan_y);
-			int bw_s    = MAX(1, (int)llround((double)w->bw * s));
-			int gw_s    = (int)llround((double)w->geom.width  * s);
-			int gh_s    = (int)llround((double)w->geom.height * s);
-			int inner_w = MAX(1, gw_s - 2 * bw_s);
-			int inner_h = MAX(1, gh_s - 2 * bw_s);
-			double cw   = (double)MAX(1, w->geom.width  - 2 * w->bw);
-			double ch   = (double)MAX(1, w->geom.height - 2 * w->bw);
-			sx = (cursor->x - (scene_x + bw_s)) * cw / (double)inner_w;
-			sy = (cursor->y - (scene_y + bw_s)) * ch / (double)inner_h;
-		} else {
-			sx = cursor->x - w->geom.x;
-			sy = cursor->y - w->geom.y;
-		}
-	}
 
 	if (time) {
 		wlr_relative_pointer_manager_v1_send_relative_motion(
@@ -3435,6 +3447,37 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
 			resize(grabc, geo, 1);
 		}
 		return;
+	}
+
+	/* Find what is under the cursor only now that it has moved, so hover
+	 * and sloppy focus follow this event instead of the previous one. */
+	xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy);
+
+	if (cursor_mode == CurPressed && !seat->drag
+			&& surface != seat->pointer_state.focused_surface
+			&& toplevel_from_wlr_surface(seat->pointer_state.focused_surface, &w, &l) >= 0) {
+		c = w;
+		surface = seat->pointer_state.focused_surface;
+		if (l) {
+			sx = cursor->x - l->scene->node.x;
+			sy = cursor->y - l->scene->node.y;
+		} else if (w && w->mon && fabs(w->mon->zoom_scale - 1.0) >= 1e-9) {
+			double s = w->mon->zoom_scale;
+			int scene_x = (int)llround((double)w->geom.x * s + w->mon->zoom_pan_x);
+			int scene_y = (int)llround((double)w->geom.y * s + w->mon->zoom_pan_y);
+			int bw_s    = MAX(1, (int)llround((double)w->bw * s));
+			int gw_s    = (int)llround((double)w->geom.width  * s);
+			int gh_s    = (int)llround((double)w->geom.height * s);
+			int inner_w = MAX(1, gw_s - 2 * bw_s);
+			int inner_h = MAX(1, gh_s - 2 * bw_s);
+			double cw   = (double)MAX(1, w->geom.width  - 2 * w->bw);
+			double ch   = (double)MAX(1, w->geom.height - 2 * w->bw);
+			sx = (cursor->x - (scene_x + bw_s)) * cw / (double)inner_w;
+			sy = (cursor->y - (scene_y + bw_s)) * ch / (double)inner_h;
+		} else {
+			sx = cursor->x - w->geom.x;
+			sy = cursor->y - w->geom.y;
+		}
 	}
 
 	if (!surface && !seat->drag && !spawnregion_active)
@@ -5172,9 +5215,19 @@ virtualkeyboard(struct wl_listener *listener, void *data)
 	struct wlr_virtual_keyboard_v1 *kb = data;
 	KeyboardGroup *group = createkeyboardgroup();
 	wlr_keyboard_set_keymap(&kb->keyboard, group->wlr_group->keyboard.keymap);
-	LISTEN(&kb->keyboard.base.events.destroy, &group->destroy, destroykeyboardgroup);
+	LISTEN(&kb->keyboard.base.events.destroy, &group->destroy, destroyvirtualkeyboard);
 
 	wlr_keyboard_group_add_keyboard(group->wlr_group, &kb->keyboard);
+	nvirtkeyboards++;
+	updatecapabilities();
+}
+
+void
+destroyvirtualkeyboard(struct wl_listener *listener, void *data)
+{
+	destroykeyboardgroup(listener, data);
+	nvirtkeyboards--;
+	updatecapabilities();
 }
 
 void
@@ -5186,6 +5239,7 @@ virtualpointer(struct wl_listener *listener, void *data)
 	wlr_cursor_attach_input_device(cursor, device);
 	if (event->suggested_output)
 		wlr_cursor_map_input_to_output(cursor, device, event->suggested_output);
+	updatecapabilities();
 }
 
 Monitor *
@@ -6477,16 +6531,70 @@ zoom(const Arg *arg)
 #define ZOOMFIT_MARGIN 0.92
 #endif
 
+/* Animate (or jump) m's zoom to scale s, keeping world point (lx, ly) at the
+ * centre of the monitor. */
+static void
+zoom_to(Monitor *m, double s, double lx, double ly)
+{
+	double fx = m->w.x + m->w.width  / 2.0;
+	double fy = m->w.y + m->w.height / 2.0;
+
+	m->zoom_anchor_fx = fx;
+	m->zoom_anchor_fy = fy;
+	m->zoom_anchor_lx = lx;
+	m->zoom_anchor_ly = ly;
+	m->zoom_target    = s;
+	m->zoom_popups_dirty = 1;
+
+	if (!animatezoom) {
+		m->zoom_scale = s;
+		m->zoom_pan_x = fx - lx * s;
+		m->zoom_pan_y = fy - ly * s;
+		m->zoom_anim_t = 1.0;
+		zoom_apply(m);
+	} else {
+		m->zoom_start_scale = m->zoom_scale;
+		m->zoom_start_pan_x = m->zoom_pan_x;
+		m->zoom_start_pan_y = m->zoom_pan_y;
+		m->zoom_anim_t = 0.0;
+		wlr_output_schedule_frame(m->wlr_output);
+	}
+}
+
+/* Zoom out so every window of the current tag fits on the monitor. Pressed
+ * again while that overview is still showing (same tag, zoom untouched), it
+ * returns to the zoom from before; the canvas position is restored too unless
+ * the canvas was moved in between (e.g. a focus glide picked a window). */
 void
 zoomfit(const Arg *arg)
 {
 	Client *c;
 	Monitor *m = selmon;
-	int have = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0, dx, dy;
-	double old_s, bw, bh, new_s, fx, fy, lx, ly;
+	int have = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0, dx, dy, tagidx;
+	double old_s, bw, bh, new_s, fx, fy, lx, ly, end_px, end_py;
 
 	if (!m)
 		return;
+
+	tagidx = getcurrenttag(m);
+	fx = m->w.x + m->w.width  / 2.0;
+	fy = m->w.y + m->w.height / 2.0;
+
+	if (m->fit_active && m->fit_tag == tagidx
+			&& fabs(m->zoom_target - m->fit_scale) < 1e-6) {
+		m->fit_active = 0;
+		if (m->canvas[tagidx].cx == m->fit_cx && m->canvas[tagidx].cy == m->fit_cy) {
+			if (m->fit_dx || m->fit_dy)
+				canvas_shift(m, -m->fit_dx, -m->fit_dy, animatecanvas);
+			lx = (fx - m->fit_prev_pan_x) / m->fit_prev_scale;
+			ly = (fy - m->fit_prev_pan_y) / m->fit_prev_scale;
+		} else {
+			lx = m->zoom_anchor_lx;
+			ly = m->zoom_anchor_ly;
+		}
+		zoom_to(m, m->fit_prev_scale, lx, ly);
+		return;
+	}
 
 	wl_list_for_each(c, &clients, link) {
 		if (!VISIBLEON(c, m) || c->isfullscreen)
@@ -6518,12 +6626,21 @@ zoomfit(const Arg *arg)
 	if (new_s > ZOOMMAX)
 		new_s = ZOOMMAX;
 
+	/* The view the overview returns to: the end state of any zoom
+	 * animation still running, otherwise the current one. */
 	old_s = m->zoom_scale;
 	if (fabs(old_s) < 1e-9)
 		old_s = 1.0;
-
-	fx = m->w.x + m->w.width  / 2.0;
-	fy = m->w.y + m->w.height / 2.0;
+	end_px = m->zoom_pan_x;
+	end_py = m->zoom_pan_y;
+	m->fit_prev_scale = old_s;
+	if (m->zoom_anim_t < 1.0 && m->zoom_target > 1e-9) {
+		m->fit_prev_scale = m->zoom_target;
+		end_px = m->zoom_anchor_fx - m->zoom_anchor_lx * m->zoom_target;
+		end_py = m->zoom_anchor_fy - m->zoom_anchor_ly * m->zoom_target;
+	}
+	m->fit_prev_pan_x = end_px;
+	m->fit_prev_pan_y = end_py;
 
 	lx = (fx - m->zoom_pan_x) / old_s;
 	ly = (fy - m->zoom_pan_y) / old_s;
@@ -6533,27 +6650,15 @@ zoomfit(const Arg *arg)
 	if (dx != 0 || dy != 0)
 		canvas_shift(m, dx, dy, animatecanvas);
 
-	m->zoom_anchor_fx = fx;
-	m->zoom_anchor_fy = fy;
-	m->zoom_anchor_lx = lx;
-	m->zoom_anchor_ly = ly;
-	m->zoom_target    = new_s;
+	m->fit_active = 1;
+	m->fit_tag = tagidx;
+	m->fit_scale = new_s;
+	m->fit_dx = dx;
+	m->fit_dy = dy;
+	m->fit_cx = m->canvas[tagidx].cx;
+	m->fit_cy = m->canvas[tagidx].cy;
 
-	if (!animatezoom) {
-		m->zoom_scale = new_s;
-		m->zoom_pan_x = fx - lx * new_s;
-		m->zoom_pan_y = fy - ly * new_s;
-		m->zoom_anim_t = 1.0;
-		m->zoom_popups_dirty = 1;
-		zoom_apply(m);
-	} else {
-		m->zoom_start_scale = old_s;
-		m->zoom_start_pan_x = m->zoom_pan_x;
-		m->zoom_start_pan_y = m->zoom_pan_y;
-		m->zoom_anim_t = 0.0;
-		m->zoom_popups_dirty = 1;
-		wlr_output_schedule_frame(m->wlr_output);
-	}
+	zoom_to(m, new_s, lx, ly);
 }
 
 void
@@ -6676,11 +6781,8 @@ spawnregion_finish(void)
 coords_done:
 
 	if (w < 10 || h < 10) {
-		if (waiting_geo_client) {
-			wlr_scene_node_set_enabled(&waiting_geo_client->scene->node, 1);
-			focusclient(waiting_geo_client, 1);
-			waiting_geo_client = NULL;
-		}
+		if (waiting_geo_client)
+			spawnregion_reveal(NULL);
 		return;
 	}
 
@@ -6691,16 +6793,28 @@ coords_done:
 	has_pending_spawn_geo    = 1;
 
 	if (waiting_geo_client) {
-		if (selmon)
-			waiting_geo_client->tags = selmon->tagset[selmon->seltags];
-		waiting_geo_client->isfloating = 1;
-		resize(waiting_geo_client, pending_spawn_geo, 0);
-		wlr_scene_node_set_enabled(&waiting_geo_client->scene->node, 1);
-		focusclient(waiting_geo_client, 1);
-
-		waiting_geo_client = NULL;
+		spawnregion_reveal(&pending_spawn_geo);
 		has_pending_spawn_geo = 0;
 	}
+}
+
+/* Show the window that waited for a spawn region, at geo if given, with the
+ * open animation (mapnotify could not play it while the window was hidden). */
+static void
+spawnregion_reveal(const struct wlr_box *geo)
+{
+	Client *c = waiting_geo_client;
+
+	waiting_geo_client = NULL;
+	if (geo) {
+		if (selmon)
+			c->tags = selmon->tagset[selmon->seltags];
+		c->isfloating = 1;
+		resize(c, *geo, 0);
+	}
+	wlr_scene_node_set_enabled(&c->scene->node, 1);
+	focusclient(c, 1);
+	openanim_start(c);
 }
 
 void

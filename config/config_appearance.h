@@ -14,7 +14,13 @@ static const double wallpaper_zoom_strength = 1.0;  /* mode 1 only: exponent app
 static const double wallpaper_pan_factor = 0.3;  /* mode 1 only: share of the canvas pan applied to the wallpaper; 1.0 = moves with windows, 0 = fixed, in between = parallax */
 static const int wallpaper_edge = 1;  /* mode 1 only: 1 = never show the background color at the edges (image always covers the monitor), 2 = same, but the parallax eases into the edge instead of stopping dead */
 #define wallpaper_overscan 0.0  /* mode 1 only: >0 = at zoom 1 the image covers the monitor times this factor (room for parallax) and is downscaled to that size when loaded; 0 = image shown at its native pixel size */
-#define wallpaper_fade 0.6  /* crossfade length (s) when the wallpaper changes at runtime ("wallpaper /path" line in the live colours file) */
+#define wallpaper_fade 0.6  /* transition length (s) when the wallpaper changes at runtime ("wallpaper /path" line in the live colours file) */
+#define wallpaper_transition 0  /* runtime change: 0 = crossfade, 1 = soft diagonal wipe */
+#define wallpaper_maxupscale 1.1  /* mode 1 only: never enlarge an image past this just to make room for parallax; small images get less parallax instead */
+#define wallpaper_maxcrop 1.0  /* mode 1 only: if cover-fit would cut off more than this share of the image width or height, or enlarge it more than 1.25 * wallpaper_maxupscale, show the whole image over a blurred, dimmed copy of itself (1.0 = always cover) */
+/* Per-image crop centre, otherwise estimated from where the detail is:
+ * { "part of the file name", x, y } with x, y as fractions of the image size. */
+#define wallpaper_focus { { NULL, 0.0f, 0.0f } }
 
 /* --- Window borders: each window has an inner and an outer border --- */
 
@@ -62,8 +68,8 @@ static const float fullscreen_bg[]         = {0.0f, 0.0f, 0.0f, 1.0f};
 #define windowshadow_color 0x00000060  /* 0xRRGGBBAA */
 #define windowshadow_offset_x 0
 #define windowshadow_offset_y 6
-#define blur 0  /* 1 = frosted glass behind translucent windows and the layer surfaces below */
-#define blur_windows 1  /* with blur: also behind translucent windows */
+#define blur_enable 0  /* 1 = frosted glass behind translucent windows and the layer surfaces below */
+#define blur_windows 1  /* with blur_enable: also behind translucent windows */
 #define blur_passes 3  /* blur strength: each pass doubles the reach */
 #define blur_radius 5
 #define blur_optimized 1  /* 1 = blur only the wallpaper, cached until it moves (cheap); 0 = blur whatever is behind, every frame */
