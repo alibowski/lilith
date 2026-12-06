@@ -696,7 +696,7 @@ static struct wlr_scene_rect *spawnregion_border[8] = {NULL, NULL, NULL, NULL, N
 #define zoomnearest 0
 #endif
 #ifndef zoomclientscale
-#define zoomclientscale 1
+#define zoomclientscale 0
 #endif
 #ifndef zoomclientscalemin
 #define zoomclientscalemin 0.25
@@ -5736,16 +5736,18 @@ popup_zoom_commit(struct wl_listener *listener, void *data)
 }
 
 /*
- * Zoom-aware client rendering.
+ * Zoom-aware client rendering (zoomclientscale, off by default).
  *
- * Zooming scales each window's buffer in the scene graph.  Shrinking a
- * 1x text buffer throws pixels away, so terminal text breaks up.  Once a
- * zoom level has settled we instead ask clients to render at
- * output_scale * zoom through wp_fractional_scale_v1 (foot, GTK4, Qt6,
- * Chromium...).  Their logical size on the canvas does not change; they
- * just hand us a buffer that is already the size it is shown at, which
- * the scene then draws 1:1.  Clients without fractional-scale support
- * keep rendering at 1x and keep being scaled (bilinear) as before.
+ * Zooming scales each window's buffer in the scene graph.  With
+ * zoomclientscale, once a zoom level has settled we instead ask clients
+ * to render at output_scale * zoom through wp_fractional_scale_v1 (GTK4,
+ * Qt6, Chromium, foot...).  Their logical size on the canvas does not
+ * change; they just hand us a buffer that is already the size it is
+ * shown at, which the scene then draws 1:1.  Clients without
+ * fractional-scale support keep rendering at 1x and keep being scaled.
+ * It is off by default because clients that lay out on a pixel grid
+ * change their layout with the scale: terminals reflow to a different
+ * number of columns and rows each time the zoom settles.
  * Popups are drawn at their logical size, so they keep the output scale.
  */
 typedef struct {
