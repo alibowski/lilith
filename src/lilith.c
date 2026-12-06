@@ -386,6 +386,7 @@ typedef struct {
 static void applybounds(Client *c, struct wlr_box *bbox);
 static void applyrules(Client *c);
 static void placecentered(Client *c);
+static void placefree(Client *c, Monitor *m, struct wlr_box *geo, double s);
 static void arrange(Monitor *m);
 static void arrangelayer(Monitor *m, struct wl_list *list,
 		struct wlr_box *usable_area, int exclusive);
@@ -906,8 +907,76 @@ placecentered(Client *c)
 	geo.y = geo.height * s > m->w.height
 			? (int)lround(cy - m->w.height / (2.0 * s))
 			: (int)lround(cy - geo.height / 2.0);
+	placefree(c, m, &geo, s);
 	c->isfloating = 1;
 	resize(c, geo, 0);
+}
+
+/* overlap of two boxes, in px² */
+static long
+boxoverlap(struct wlr_box a, struct wlr_box b)
+{
+	long w = MIN(a.x + a.width, b.x + b.width) - MAX(a.x, b.x);
+	long h = MIN(a.y + a.height, b.y + b.height) - MAX(a.y, b.y);
+	return w > 0 && h > 0 ? w * h : 0;
+}
+
+/* Don't stack a new window on the ones already on screen: keep *geo if it
+ * is free, else move it to the free spot (or the least covered one) of the
+ * visible work area nearest to where it would have opened. */
+void
+placefree(Client *c, Monitor *m, struct wlr_box *geo, double s)
+{
+	const int step = 24, gap = 12;
+	struct wlr_box area, best = *geo, t;
+	long bestov = -1, ov;
+	double bestd = 0, d;
+	Client *o;
+	int x, y;
+
+	/* visible work area in canvas coordinates, less a margin */
+	area.x = (int)lround((m->w.x - m->zoom_pan_x) / s) + gap;
+	area.y = (int)lround((m->w.y - m->zoom_pan_y) / s) + gap;
+	area.width = (int)lround(m->w.width / s) - 2 * gap;
+	area.height = (int)lround(m->w.height / s) - 2 * gap;
+	if (fabs(s - 1.0) < 1e-9) {
+		area.x = m->w.x + gap;
+		area.y = m->w.y + gap;
+	}
+	if (geo->width > area.width || geo->height > area.height)
+		return;
+
+	for (y = area.y; y + geo->height <= area.y + area.height; y += step) {
+		for (x = area.x; x + geo->width <= area.x + area.width; x += step) {
+			t = *geo;
+			t.x = x;
+			t.y = y;
+			ov = 0;
+			wl_list_for_each(o, &clients, link) {
+				struct wlr_box ob;
+				if (o == c || o->mon != m || !VISIBLEON(o, m) || o->minimized)
+					continue;
+				ob = o->geom;
+				ob.x -= gap; ob.y -= gap;
+				ob.width += 2 * gap; ob.height += 2 * gap;
+				ov += boxoverlap(t, ob);
+			}
+			d = hypot(x - geo->x, y - geo->y);
+			if (bestov < 0 || ov < bestov || (ov == bestov && d < bestd)) {
+				best = t;
+				bestov = ov;
+				bestd = d;
+			}
+		}
+	}
+	/* the centre spot is free (or no spot is any better): keep it */
+	t = *geo;
+	ov = 0;
+	wl_list_for_each(o, &clients, link)
+		if (o != c && o->mon == m && VISIBLEON(o, m) && !o->minimized)
+			ov += boxoverlap(t, o->geom);
+	if (bestov >= 0 && ov > bestov)
+		*geo = best;
 }
 
 void
