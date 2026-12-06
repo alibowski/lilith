@@ -3818,7 +3818,8 @@ resize(Client *c, struct wlr_box geo, int interact)
 	bbox = interact ? &sgeom : &c->mon->w;
 
 	client_set_bounds(c, geo.width, geo.height);
-	if (c->fillmax && (geo.width != c->fill_geom.width
+	/* (going fullscreen keeps it: leaving restores the filled box) */
+	if (c->fillmax && !c->isfullscreen && (geo.width != c->fill_geom.width
 			|| geo.height != c->fill_geom.height))
 		fillmax_clear(c);
 	c->geom = geo;
