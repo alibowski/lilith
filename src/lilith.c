@@ -3148,17 +3148,20 @@ openanim_spawn(Client *c)
 	a->a0 = openalpha;
 	closeanim_zoom_init(a, m);
 
-	if (fabs(m->zoom_scale - 1.0) >= 1e-9)
-		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
-
+	/* Copy the window stretched to its box: a window placed with a spawn
+	 * region still shows the buffer it drew before it learnt its size,
+	 * which would otherwise make the copy too big to visibly grow. */
+	wlr_scene_node_for_each_buffer(&c->scene_surface->node, geoanim_scale_buffers, c);
 	if (!closeanim_copy(a, &c->scene->node, c->scene->node.parent,
 			-1, -c->scene->node.x, -c->scene->node.y) || a->n == 0) {
 		if (a->n > 0)
 			wlr_scene_node_destroy(a->nodes[0].node);
 		free(a->nodes);
 		free(a);
+		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
 		return;
 	}
+	wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
 
 	a->tree = wlr_scene_tree_from_node(a->nodes[0].node);
 	wlr_scene_node_place_above(&a->tree->node, &c->scene->node);
