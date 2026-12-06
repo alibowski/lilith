@@ -6181,7 +6181,7 @@ zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 	struct wlr_surface *surf;
 	struct wlr_subsurface *sub;
 	double s;
-	int w, h, bw;
+	int w, h, bw, fw, fh;
 
 	(void)sx; (void)sy;
 
@@ -6217,16 +6217,22 @@ zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 			zoomlod_update(buf, surf, 0);
 			return;
 		}
-		/* exactly fill the zoomed frame inside the borders */
+	} else if (wlr_surface_get_root_surface(surf) == client_surface(c) && !client_is_x11(c)) {
+		zoom_buf_hook(buf);
+	}
+	zoom_surface_size(buf, surf, &w, &h);
+	w = MAX(1, (int)llround(w * s));
+	h = MAX(1, (int)llround(h * s));
+	if (surf == client_surface(c)) {
+		/* where that only differs by rounding, fill the zoomed frame
+		 * inside the borders exactly, leaving no gap next to them */
 		bw = (int)llround((double)c->bw * s);
-		w = MAX(1, (int)llround((double)c->geom.width * s) - 2 * bw);
-		h = MAX(1, (int)llround((double)c->geom.height * s) - 2 * bw);
-	} else {
-		if (wlr_surface_get_root_surface(surf) == client_surface(c) && !client_is_x11(c))
-			zoom_buf_hook(buf);
-		zoom_surface_size(buf, surf, &w, &h);
-		w = MAX(1, (int)llround(w * s));
-		h = MAX(1, (int)llround(h * s));
+		fw = MAX(1, (int)llround((double)c->geom.width * s) - 2 * bw);
+		fh = MAX(1, (int)llround((double)c->geom.height * s) - 2 * bw);
+		if (abs(w - fw) <= 1)
+			w = fw;
+		if (abs(h - fh) <= 1)
+			h = fh;
 	}
 	wlr_scene_buffer_set_dest_size(buf, w, h);
 	zoomlod_update(buf, surf, zoomlod_level(buf, surf, m->wlr_output->scale));
