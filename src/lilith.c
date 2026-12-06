@@ -387,6 +387,7 @@ static void applybounds(Client *c, struct wlr_box *bbox);
 static void applyrules(Client *c);
 static void placecentered(Client *c);
 static void placefree(Client *c, Monitor *m, struct wlr_box *geo, double s);
+static void zoom_set_at(Monitor *m, double s, double fx, double fy);
 static void arrange(Monitor *m);
 static void arrangelayer(Monitor *m, struct wl_list *list,
 		struct wlr_box *usable_area, int exclusive);
@@ -1115,6 +1116,36 @@ axisnotify(struct wl_listener *listener, void *data)
 		return;
 	}
 
+	/* Touchpad (finger) scrolling sends many small deltas: a zoom step per
+	 * event made it jumpy. On empty canvas it pans instead (like dragging
+	 * the canvas); with Super it zooms smoothly around the cursor. Mouse
+	 * wheels keep the scroll bindings below. */
+	if (event->source == WL_POINTER_AXIS_SOURCE_FINGER && !locked) {
+		Monitor *m = xytomon(cursor->x, cursor->y);
+		if (m && CLEANMASK(mods) == CLEANMASK(MODKEY)) {
+			if (event->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL)
+				zoom_set_at(m, m->zoom_scale * exp(-event->delta * 0.006),
+						cursor->x, cursor->y);
+			return;
+		}
+		if (m && click == ClkRoot && !mods) {
+			static double accx, accy;
+			double s = m->zoom_scale > 1e-9 ? m->zoom_scale : 1.0;
+			int dx, dy;
+			if (event->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL)
+				accy -= event->delta / s;
+			else
+				accx -= event->delta / s;
+			dx = (int)accx;
+			dy = (int)accy;
+			accx -= dx;
+			accy -= dy;
+			if (dx || dy)
+				canvas_shift(m, dx, dy, 0);
+			return;
+		}
+	}
+
 	if (event->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL) {
 		unsigned int btn = (event->delta > 0 || event->delta_discrete > 0)
 				? SCROLL_DOWN : SCROLL_UP;
@@ -1809,6 +1840,29 @@ createnotify(struct wl_listener *listener, void *data)
 	LISTEN(&toplevel->events.set_title, &c->set_title, updatetitle);
 }
 
+/* Touchpad gestures on the canvas. A pinch that starts over empty canvas
+ * (or anywhere with Super held) zooms the canvas continuously around the
+ * cursor; over a window it goes to the app (browser zoom etc.). */
+static int pinch_canvas;
+static Monitor *pinch_mon;
+static double pinch_start_scale = 1.0;
+
+static int
+pinch_wants_canvas(void)
+{
+	Client *c = NULL;
+	LayerSurface *l = NULL;
+	struct wlr_keyboard *kb = wlr_seat_get_keyboard(seat);
+	uint32_t mods = kb ? wlr_keyboard_get_modifiers(kb) : 0;
+
+	if (locked)
+		return 0;
+	if (CLEANMASK(mods) == CLEANMASK(MODKEY))
+		return 1;
+	xytonode(cursor->x, cursor->y, NULL, &c, &l, NULL, NULL);
+	return !c && !l;
+}
+
 typedef struct {
 	struct wl_listener pinch_begin;
 	struct wl_listener pinch_update;
@@ -1822,7 +1876,16 @@ pinchbegin(struct wl_listener *listener, void *data)
 {
 	struct wlr_pointer_pinch_begin_event *event = data;
 	(void)listener;
-	if (!pointer_gestures || !event)
+	if (!event)
+		return;
+	pinch_canvas = pinch_wants_canvas();
+	if (pinch_canvas) {
+		Monitor *m = xytomon(cursor->x, cursor->y);
+		pinch_mon = m ? m : selmon;
+		pinch_start_scale = pinch_mon ? pinch_mon->zoom_scale : 1.0;
+		return;
+	}
+	if (!pointer_gestures)
 		return;
 	wlr_pointer_gestures_v1_send_pinch_begin(pointer_gestures, seat,
 		event->time_msec, event->fingers);
@@ -1833,7 +1896,15 @@ pinchupdate(struct wl_listener *listener, void *data)
 {
 	struct wlr_pointer_pinch_update_event *event = data;
 	(void)listener;
-	if (!pointer_gestures || !event)
+	if (!event)
+		return;
+	if (pinch_canvas) {
+		if (pinch_mon)
+			zoom_set_at(pinch_mon, pinch_start_scale * event->scale,
+					cursor->x, cursor->y);
+		return;
+	}
+	if (!pointer_gestures)
 		return;
 	wlr_pointer_gestures_v1_send_pinch_update(pointer_gestures, seat,
 		event->time_msec, event->dx, event->dy,
@@ -1845,7 +1916,14 @@ pinchend(struct wl_listener *listener, void *data)
 {
 	struct wlr_pointer_pinch_end_event *event = data;
 	(void)listener;
-	if (!pointer_gestures || !event)
+	if (!event)
+		return;
+	if (pinch_canvas) {
+		pinch_canvas = 0;
+		pinch_mon = NULL;
+		return;
+	}
+	if (!pointer_gestures)
 		return;
 	wlr_pointer_gestures_v1_send_pinch_end(pointer_gestures, seat,
 		event->time_msec, event->cancelled);
@@ -6998,6 +7076,28 @@ zoom(const Arg *arg)
 		selmon->zoom_popups_dirty = 1;
 		wlr_output_schedule_frame(selmon->wlr_output);
 	}
+}
+
+/* Set m's zoom to s at once (no animation), keeping the canvas point under
+ * screen point (fx, fy) where it is: for continuous input (pinch, touchpad). */
+static void
+zoom_set_at(Monitor *m, double s, double fx, double fy)
+{
+	double old_s = m->zoom_scale, lx, ly;
+
+	if (s < ZOOMMIN) s = ZOOMMIN;
+	if (s > ZOOMMAX) s = ZOOMMAX;
+	if (fabs(s - old_s) < 1e-4)
+		return;
+	lx = (fx - m->zoom_pan_x) / old_s;
+	ly = (fy - m->zoom_pan_y) / old_s;
+	m->zoom_scale = m->zoom_target = s;
+	m->zoom_pan_x = fx - lx * s;
+	m->zoom_pan_y = fy - ly * s;
+	m->zoom_anim_t = 1.0;
+	m->zoom_popups_dirty = 1;
+	zoom_apply(m);
+	wlr_output_schedule_frame(m->wlr_output);
 }
 
 #ifndef ZOOMFIT_MARGIN
