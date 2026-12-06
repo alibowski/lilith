@@ -38,6 +38,15 @@
 #define focusglideduration 0.35  /* length of the glide */
 #define focusglidebezier ".22,.8,.24,1"  /* easing curve of the glide (ease-out) */
 
+/* --- Move/resize animation: programmatic geometry changes (togglefillmax,
+ *     client maximise requests, fullscreen on/off, keyboard move/resize)
+ *     glide to the new box; mouse drags always follow the cursor 1:1.
+ *     The client is configured once and its buffer is stretched meanwhile. --- */
+#define animatemove    1  /* 1 = enabled, 0 = windows jump to their new geometry */
+#define moveduration   0.3  /* animation length */
+#define movebezier     ".05,.9,.2,1"  /* easing curve: fast start, long soft landing */
+#define animatekeymove 1  /* 1 = also animate keyboard move/resize steps */
+
 /* --- Window close animation: the window shrinks and fades out --- */
 #define animateclose   1  /* 1 = enabled, 0 = windows vanish instantly */
 #define closeduration  0.4  /* animation length */
