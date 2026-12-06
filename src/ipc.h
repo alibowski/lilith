@@ -4,7 +4,9 @@
  *   $LILITH_IPC_DIR/state.json  rewritten atomically on every printstatus()
  *   $LILITH_IPC_DIR/cmd         FIFO, newline-separated commands:
  *       view N | toggleview N | tag N        (N in 1..TAGCOUNT)
- *       focus ID                             (ID from state.json "clients")
+ *       focus ID                             (ID from state.json "clients";
+ *                                             restores it if minimised)
+ *       minimize [ID] | restore [ID]         (focused window / last minimised)
  *       killclient | zoomfit | homecanvas | togglebar | togglefullscreen
  *
  * LILITH_IPC_DIR defaults to $XDG_RUNTIME_DIR/lilith.
@@ -52,6 +54,17 @@ ipc_close(void)
 	ipc_fd = -1;
 }
 
+static Client *
+ipc_client(unsigned long id)
+{
+	Client *c;
+
+	wl_list_for_each(c, &clients, link)
+		if (c->id == id && c->mon)
+			return c;
+	return NULL;
+}
+
 static void
 ipc_focus(unsigned long id)
 {
@@ -62,6 +75,11 @@ ipc_focus(unsigned long id)
 		if (c->id != id || !c->mon)
 			continue;
 		selmon = c->mon;
+		if (c->minimized) {
+			winctl_restore(c); /* views its tag and focuses it */
+			pantoclient(c);
+			return;
+		}
 		if (!VISIBLEON(c, c->mon) && (c->tags & TAGMASK)) {
 			arg.ui = c->tags & TAGMASK & -(c->tags & TAGMASK); /* lowest tag */
 			view(&arg);
@@ -103,6 +121,23 @@ ipc_run(char *line)
 		if (!num || !(id = strtoul(num, &end, 10)) || *end || id > UINT_MAX)
 			return;
 		ipc_focus(id);
+		return;
+	}
+	if (!strcmp(cmd, "minimize") || !strcmp(cmd, "restore")) {
+		unsigned long id = 0;
+		Client *c = NULL;
+		if (num && (!(id = strtoul(num, &end, 10)) || *end || !(c = ipc_client(id))))
+			return;
+		if (cmd[0] == 'm') {
+			if (!c && selmon)
+				c = focustop(selmon);
+			winctl_minimize(c);
+		} else if (c) {
+			winctl_restore(c);
+			winctl_reveal(c);
+		} else {
+			restoreminimized(&arg);
+		}
 		return;
 	}
 	for (i = 0; i < LENGTH(cmds); i++) {
@@ -259,8 +294,8 @@ ipc_writestate(void)
 		ipc_jsonstr(f, client_get_appid(c));
 		fputs(",\"title\":", f);
 		ipc_jsonstr(f, client_get_title(c));
-		fprintf(f, ",\"focused\":%s,\"tags\":%"PRIu32"}",
-			c == sel ? "true" : "false", c->tags);
+		fprintf(f, ",\"focused\":%s,\"minimized\":%s,\"tags\":%"PRIu32"}",
+			c == sel ? "true" : "false", c->minimized ? "true" : "false", c->tags);
 	}
 	fputs("]}\n", f);
 	if (fclose(f) != 0) {
