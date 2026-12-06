@@ -23,6 +23,8 @@ static int ipc_fd = -1;
 static struct wl_event_source *ipc_src;
 static char ipc_buf[512];
 static size_t ipc_len;
+static char *ipc_state;       /* last state.json written, to skip no-op rewrites */
+static size_t ipc_statelen;
 
 static int ipc_event(int fd, uint32_t mask, void *data);
 
@@ -178,6 +180,9 @@ ipc_cleanup(void)
 	char path[4200];
 
 	ipc_close();
+	free(ipc_state);
+	ipc_state = NULL;
+	ipc_statelen = 0;
 	if (!ipc_dir[0])
 		return;
 	snprintf(path, sizeof(path), "%s/state.json", ipc_dir);
@@ -207,7 +212,9 @@ ipc_jsonstr(FILE *f, const char *s)
 static void
 ipc_writestate(void)
 {
-	char tmp[4200], path[4200];
+	char tmp[4200], path[4200], *buf = NULL;
+	size_t len = 0, off;
+	ssize_t n;
 	uint32_t occ = 0, urg = 0, ts;
 	Client *c, *sel;
 	Monitor *m = selmon;
@@ -216,14 +223,8 @@ ipc_writestate(void)
 
 	if (!ipc_dir[0] || !m)
 		return;
-	snprintf(path, sizeof(path), "%s/state.json", ipc_dir);
-	snprintf(tmp, sizeof(tmp), "%s/.state.json.tmp", ipc_dir);
-	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)) < 0)
+	if (!(f = open_memstream(&buf, &len)))
 		return;
-	if (!(f = fdopen(fd, "w"))) {
-		close(fd);
-		return;
-	}
 
 	wl_list_for_each(c, &clients, link) {
 		if (c->mon != m)
@@ -262,11 +263,35 @@ ipc_writestate(void)
 			c == sel ? "true" : "false", c->tags);
 	}
 	fputs("]}\n", f);
+	if (fclose(f) != 0) {
+		free(buf);
+		return;
+	}
 
-	if (fclose(f) == 0)
-		rename(tmp, path);
-	else
+	/* printstatus() runs on every focus, title and arrange change; only
+	 * touch the file (and wake its watchers) when the state differs. */
+	if (ipc_state && len == ipc_statelen && !memcmp(buf, ipc_state, len)) {
+		free(buf);
+		return;
+	}
+
+	snprintf(path, sizeof(path), "%s/state.json", ipc_dir);
+	snprintf(tmp, sizeof(tmp), "%s/.state.json.tmp", ipc_dir);
+	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)) < 0) {
+		free(buf);
+		return;
+	}
+	for (off = 0; off < len; off += (size_t)n)
+		if ((n = write(fd, buf + off, len - off)) <= 0)
+			break;
+	if (close(fd) == 0 && off == len && rename(tmp, path) == 0) {
+		free(ipc_state);
+		ipc_state = buf;
+		ipc_statelen = len;
+	} else {
 		unlink(tmp);
+		free(buf);
+	}
 }
 #else
 static void ipc_init(void) {}

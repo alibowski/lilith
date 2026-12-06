@@ -38,6 +38,15 @@
 #define focusglideduration 0.35  /* length of the glide */
 #define focusglidebezier ".22,.8,.24,1"  /* easing curve of the glide (ease-out) */
 
+/* --- Move/resize animation: programmatic geometry changes (togglefillmax,
+ *     client maximise requests, fullscreen on/off, keyboard move/resize)
+ *     glide to the new box; mouse drags always follow the cursor 1:1.
+ *     The client is configured once and its buffer is stretched meanwhile. --- */
+#define animatemove    1  /* 1 = enabled, 0 = windows jump to their new geometry */
+#define moveduration   0.3  /* animation length */
+#define movebezier     ".05,.9,.2,1"  /* easing curve: fast start, long soft landing */
+#define animatekeymove 1  /* 1 = also animate keyboard move/resize steps */
+
 /* --- Window close animation: the window shrinks and fades out --- */
 #define animateclose   1  /* 1 = enabled, 0 = windows vanish instantly */
 #define closeduration  0.4  /* animation length */
@@ -51,6 +60,7 @@
 #define openbezier    ".28,.67,.28,1.04"  /* easing curve */
 #define openscale     0.8  /* starting size relative to the final size */
 #define openalpha     0.0  /* starting opacity (0.0 = fully transparent) */
+#define openalphaend  0.0  /* fraction of openduration after which the window is fully opaque (linear fade); 0 = fade follows openbezier */
 
 /* --- Canvas zoom --- */
 #define ZOOMMIN 0.3  /* smallest allowed zoom factor (0.3 = 30%); also used to warn when the wallpaper is too small */
