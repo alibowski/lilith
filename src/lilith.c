@@ -272,7 +272,12 @@ struct Monitor {
 	uint64_t tag_start_ms;
 	int tag_anim;
 	struct wlr_scene_rect *wp_bg;
-	struct wlr_scene_buffer *wp_img, *wp_old;
+	struct wlr_scene_buffer *wp_img, *wp_old, *wp_blur, *wp_old_blur;
+	struct wlr_scene_tree *wp_wipe;
+	struct wlr_scene_buffer **wp_pieces;
+	int wp_npieces;
+	struct wlr_box wp_gbox[2];   /* old backdrop and image as placed: monitor-local dest */
+	struct wlr_fbox wp_gsrc[2];  /* and source box, for the wipe pieces */
 	int wp_valid, wp_warned;
 	double wp_zoom, wp_scale, wp_tx, wp_ty;
 	struct wlr_box wp_box;
@@ -2153,6 +2158,7 @@ gpureset(struct wl_listener *listener, void *data)
 
 	wlr_allocator_destroy(old_alloc);
 	wlr_renderer_destroy(old_drw);
+	wallpaper_gpureset();
 }
 
 void
