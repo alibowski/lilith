@@ -160,6 +160,7 @@ typedef struct {
 	int opening;
 	int was_vis;
 	struct wlr_scene_tree *open_tree;
+	unsigned int id; /* stable, for IPC */
 } Client;
 
 typedef struct {
@@ -380,6 +381,7 @@ static void focusclient(Client *c, int lift);
 static void focusmon(const Arg *arg);
 static void focusstack(const Arg *arg);
 static void focusstackcenter(const Arg *arg);
+static void pantoclient(Client *c);
 static void focusdir(const Arg *arg);
 static Client *focustop(Monitor *m);
 static void fullscreennotify(struct wl_listener *listener, void *data);
@@ -677,6 +679,7 @@ static struct wlr_scene_rect *spawnregion_border[8] = {NULL, NULL, NULL, NULL, N
 #include "client.h"
 #include "wallpaper.h"
 #include "bar.h"
+#include "ipc.h"
 
 void
 applybounds(Client *c, struct wlr_box *bbox)
@@ -1016,6 +1019,7 @@ cleanup(void)
 {
 	cleanuplisteners();
 	bar_cleanup();
+	ipc_cleanup();
 #ifdef XWAYLAND
 	wlr_xwayland_destroy(xwayland);
 	xwayland = NULL;
@@ -1930,17 +1934,19 @@ focusstack(const Arg *arg)
 void
 focusstackcenter(const Arg *arg)
 {
-	Monitor *m;
-	Client *c;
+	focusstack(arg);
+	pantoclient(focustop(selmon));
+}
+
+/* pan the canvas so c ends up in the centre of the (zoomed) view */
+void
+pantoclient(Client *c)
+{
+	Monitor *m = c ? c->mon : NULL;
 	int dx, dy;
 	double s, scr_cx, scr_cy;
 
-	focusstack(arg);
-
-	m = selmon;
-	if (!m)
-		return;
-	if (!(c = focustop(m)) || c->isfullscreen)
+	if (!m || c->isfullscreen)
 		return;
 
 	s = m->zoom_scale;
@@ -2818,6 +2824,7 @@ mapnotify(struct wl_listener *listener, void *data)
 	Client *w, *c = wl_container_of(listener, c, map);
 	Monitor *m;
 	int i;
+	static unsigned int lastid;
 
 	c->scene = client_surface(c)->data = wlr_scene_tree_create(layers[LyrTile]);
 	wlr_scene_node_set_enabled(&c->scene->node, client_is_unmanaged(c));
@@ -2827,6 +2834,8 @@ mapnotify(struct wl_listener *listener, void *data)
 	c->scene->node.data = c->scene_surface->node.data = c;
 
 	client_get_geometry(c, &c->geom);
+	if (!c->id)
+		c->id = ++lastid;
 
 	if (client_is_unmanaged(c)) {
 		wlr_scene_node_reparent(&c->scene->node, layers[LyrFloat]);
@@ -3277,6 +3286,7 @@ printstatus(void)
 		printf("%s layout ><>\n", m->wlr_output->name);
 	}
 	fflush(stdout);
+	ipc_writestate();
 	bar_draw_all();
 }
 
@@ -3851,6 +3861,7 @@ setup(void)
 #endif
 
 	bar_init();
+	ipc_init();
 #ifdef LIVECOLORS_FILE
 	livecolors_init();
 #endif

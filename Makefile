@@ -21,7 +21,7 @@ lilith: lilith.o util.o
 	$(CC) lilith.o util.o $(LILITHCFLAGS) $(LDFLAGS) $(LDLIBS) -o $@
 lilith.o: lilith.c client.h wallpaper.h bar.h stb_image.h config.h config.mk \
 	config/config_appearance.h config/config_animation.h config/config_bar.h \
-	config/config_input.h config/config_keys.h cursor-shape-v1-protocol.h \
+	config/config_input.h config/config_keys.h ipc.h cursor-shape-v1-protocol.h \
 	pointer-constraints-unstable-v1-protocol.h wlr-layer-shell-unstable-v1-protocol.h \
 	wlr-output-power-management-unstable-v1-protocol.h xdg-shell-protocol.h \
 	tablet-v2-protocol.h
