@@ -152,6 +152,7 @@ typedef struct {
 	unsigned int obw;
 	uint32_t tags;
 	int isfloating, isurgent, isfullscreen, isfakefullscreen;
+	int iscentered; /* a rule asked to open it centred, without a spawn region */
 	uint32_t resize;
 	int saved_cx, saved_cy;
 	int saved_cw, saved_ch;
@@ -342,6 +343,7 @@ typedef struct {
 	uint32_t tags;
 	int isfloating;
 	int monitor;
+	int center; /* 1 = open floating at its own size, centred on screen */
 } Rule;
 
 typedef struct {
@@ -369,6 +371,7 @@ typedef struct {
 
 static void applybounds(Client *c, struct wlr_box *bbox);
 static void applyrules(Client *c);
+static void placecentered(Client *c);
 static void arrange(Monitor *m);
 static void arrangelayer(Monitor *m, struct wl_list *list,
 		struct wlr_box *usable_area, int exclusive);
@@ -804,6 +807,7 @@ applyrules(Client *c)
 		if ((!r->title || strstr(title, r->title))
 				&& (!r->id || strstr(appid, r->id))) {
 			c->isfloating = r->isfloating;
+			c->iscentered |= r->center;
 			newtags |= r->tags;
 			i = 0;
 			wl_list_for_each(m, &mons, link) {
@@ -815,6 +819,34 @@ applyrules(Client *c)
 
 	c->isfloating |= client_is_float_type(c);
 	setmon(c, mon, newtags);
+}
+
+/* Open c floating at its own size, centred on the visible part of its
+ * monitor's work area (also when zoomed), instead of waiting for a spawn
+ * region to be drawn. */
+void
+placecentered(Client *c)
+{
+	Monitor *m = c->mon ? c->mon : selmon;
+	struct wlr_box geo = c->geom;
+	double s, cx, cy;
+
+	if (!m)
+		return;
+	s = fabs(m->zoom_scale) >= 1e-9 ? m->zoom_scale : 1.0;
+	cx = m->w.x + m->w.width / 2.0;
+	cy = m->w.y + m->w.height / 2.0;
+	if (fabs(s - 1.0) >= 1e-9) {
+		cx = (cx - m->zoom_pan_x) / s;
+		cy = (cy - m->zoom_pan_y) / s;
+	}
+	geo.x = (int)lround(cx - geo.width / 2.0);
+	/* taller than the work area: keep its top (title, tabs) on screen */
+	geo.y = geo.height * s > m->w.height
+			? (int)lround(cy - m->w.height / (2.0 * s))
+			: (int)lround(cy - geo.height / 2.0);
+	c->isfloating = 1;
+	resize(c, geo, 0);
 }
 
 void
@@ -3236,7 +3268,9 @@ mapnotify(struct wl_listener *listener, void *data)
 	printstatus();
 
 	if (!client_is_unmanaged(c)) {
-		if (c->isfullscreen || waiting_geo_client) {
+		if (c->iscentered && !c->isfullscreen && !has_pending_spawn_geo) {
+			placecentered(c);
+		} else if (c->isfullscreen || waiting_geo_client) {
 			wlr_scene_node_set_enabled(&c->scene->node, 1);
 		} else if (has_pending_spawn_geo) {
 			has_pending_spawn_geo = 0;
