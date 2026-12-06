@@ -11,6 +11,8 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
+#include <scenefx/render/fx_renderer/fx_renderer.h>
+#include <scenefx/types/wlr_scene.h>
 #include <wlr/backend.h>
 #include <wlr/backend/libinput.h>
 #include <wlr/render/allocator.h>
@@ -45,7 +47,6 @@
 #include <wlr/types/wlr_primary_selection.h>
 #include <wlr/types/wlr_primary_selection_v1.h>
 #include <wlr/types/wlr_relative_pointer_v1.h>
-#include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_screencopy_v1.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_server_decoration.h>
@@ -115,6 +116,7 @@ typedef struct {
 
 	struct wlr_scene_rect *inner_border[4];
 	struct wlr_scene_rect *outer_border[4];
+	struct wlr_scene_shadow *shadow; /* fx.h, NULL unless windowshadow */
 
 	struct wlr_scene_tree *scene_surface;
 	struct wl_list link;
@@ -209,6 +211,7 @@ typedef struct {
 	struct wlr_scene_layer_surface_v1 *scene_layer;
 	struct wl_list link;
 	int mapped;
+	int fxblur; /* namespace is in blur_layer_namespaces (fx.h) */
 	struct wlr_layer_surface_v1 *layer_surface;
 
 	struct wl_listener destroy;
@@ -282,6 +285,8 @@ struct Monitor {
 	double wp_zoom, wp_scale, wp_tx, wp_ty;
 	struct wlr_box wp_box;
 	double wp_k, wp_ox, wp_oy;
+	struct wlr_scene_optimized_blur *blur_node; /* fx.h: cached wallpaper blur */
+	int blur_stale;
 	struct wlr_scene_buffer *bar_scene;
 	struct wlr_box bar_area;
 	int showbar;
@@ -760,6 +765,7 @@ static struct wlr_scene_rect *spawnregion_border[8] = {NULL, NULL, NULL, NULL, N
 #endif
 
 #include "client.h"
+#include "fx.h"
 #include "wallpaper.h"
 #include "bar.h"
 #include "ipc.h"
@@ -1152,6 +1158,7 @@ cleanupmon(struct wl_listener *listener, void *data)
 	wlr_scene_node_destroy(&m->fullscreen_bg->node);
 	bar_mon_destroy(m);
 	wallpaper_mon_destroy(m);
+	fx_mon_destroy(m);
 	{
 		MonitorState *ms, *tmp_ms;
 		wl_list_for_each_safe(ms, tmp_ms, &savedstates, link) {
@@ -1259,6 +1266,8 @@ commitlayersurfacenotify(struct wl_listener *listener, void *data)
 		l->layer_surface->current = old_state;
 		return;
 	}
+
+	fx_layer_commit(l);
 
 	if (layer_surface->current.committed == 0 && l->mapped == layer_surface->surface->mapped)
 		return;
@@ -1445,6 +1454,7 @@ createlayersurface(struct wl_listener *listener, void *data)
 	l->popups = surface->data = wlr_scene_tree_create(layer_surface->current.layer
 			< ZWLR_LAYER_SHELL_V1_LAYER_TOP ? layers[LyrTop] : scene_layer);
 	l->scene->node.data = l->popups->node.data = l;
+	l->fxblur = fx_namespace_blurred(layer_surface->namespace);
 
 	wl_list_insert(&l->mon->layers[layer_surface->pending.layer],&l->link);
 	wlr_surface_send_enter(surface, layer_surface->output);
@@ -1574,6 +1584,7 @@ createmon(struct wl_listener *listener, void *data)
 	wlr_scene_node_set_enabled(&m->fullscreen_bg->node, 0);
 
 	wallpaper_mon_create(m);
+	fx_mon_create(m);
 	bar_mon_create(m);
 	m->scene_output = wlr_scene_output_create(scene, wlr_output);
 	if (m->m.x == -1 && m->m.y == -1)
@@ -2141,7 +2152,7 @@ gpureset(struct wl_listener *listener, void *data)
 	struct wlr_renderer *old_drw = drw;
 	struct wlr_allocator *old_alloc = alloc;
 	struct Monitor *m;
-	if (!(drw = wlr_renderer_autocreate(backend)))
+	if (!(drw = fx_renderer_create(backend)))
 		die("couldn't recreate renderer");
 
 	if (!(alloc = wlr_allocator_autocreate(backend, drw)))
@@ -2539,6 +2550,10 @@ typedef struct {
 	float opacity;
 	float color[4];
 	int sx, sy;
+	/* fx.h effects, scaled along with the node */
+	int radius;
+	struct clipped_region clip;
+	float sigma;
 } CloseNode;
 
 typedef struct {
@@ -2627,8 +2642,9 @@ closeanim_copy(CloseAnim *a, struct wlr_scene_node *src,
 {
 	struct wlr_scene_node *dn = NULL;
 	CloseNode *cn;
-	float opacity = 1.0f, color[4] = {0};
-	int idx, w = 0, h = 0, ax = pax + src->x, ay = pay + src->y;
+	float opacity = 1.0f, color[4] = {0}, sigma = 0.0f;
+	int idx, w = 0, h = 0, ax = pax + src->x, ay = pay + src->y, radius = 0;
+	struct clipped_region clip = {0};
 
 	if (!src->enabled)
 		return 1;
@@ -2649,7 +2665,27 @@ closeanim_copy(CloseAnim *a, struct wlr_scene_node *src,
 		dr = wlr_scene_rect_create(dstparent, w, h, color);
 		if (!dr)
 			return 0;
+		wlr_scene_rect_set_corner_radius(dr, sr->corner_radius, sr->corners);
+		wlr_scene_rect_set_clipped_region(dr, sr->clipped_region);
+		radius = sr->corner_radius;
+		clip = sr->clipped_region;
 		dn = &dr->node;
+		break;
+	}
+	case WLR_SCENE_NODE_SHADOW: {
+		struct wlr_scene_shadow *ss = wlr_scene_shadow_from_node(src), *ds;
+		w = ss->width;
+		h = ss->height;
+		memcpy(color, ss->color, sizeof(color));
+		ds = wlr_scene_shadow_create(dstparent, w, h, ss->corner_radius,
+				ss->blur_sigma, color);
+		if (!ds)
+			return 0;
+		wlr_scene_shadow_set_clipped_region(ds, ss->clipped_region);
+		radius = ss->corner_radius;
+		clip = ss->clipped_region;
+		sigma = ss->blur_sigma;
+		dn = &ds->node;
 		break;
 	}
 	case WLR_SCENE_NODE_BUFFER: {
@@ -2665,6 +2701,12 @@ closeanim_copy(CloseAnim *a, struct wlr_scene_node *src,
 		wlr_scene_buffer_set_filter_mode(db, sb->filter_mode);
 		wlr_scene_buffer_set_dest_size(db, w, h);
 		wlr_scene_buffer_set_opacity(db, sb->opacity);
+		wlr_scene_buffer_set_corner_radius(db, sb->corner_radius, sb->corners);
+		wlr_scene_buffer_set_backdrop_blur(db, sb->backdrop_blur);
+		wlr_scene_buffer_set_backdrop_blur_optimized(db, sb->backdrop_blur_optimized);
+		wlr_scene_buffer_set_backdrop_blur_ignore_transparent(db,
+				sb->backdrop_blur_ignore_transparent);
+		radius = sb->corner_radius;
 		db->point_accepts_input = closeanim_no_input;
 		opacity = sb->opacity;
 		dn = &db->node;
@@ -2690,6 +2732,9 @@ closeanim_copy(CloseAnim *a, struct wlr_scene_node *src,
 	cn->h = h;
 	cn->opacity = opacity;
 	memcpy(cn->color, color, sizeof(color));
+	cn->radius = radius;
+	cn->clip = clip;
+	cn->sigma = sigma;
 
 	if (src->type == WLR_SCENE_NODE_TREE) {
 		struct wlr_scene_node *ch;
@@ -2701,6 +2746,19 @@ closeanim_copy(CloseAnim *a, struct wlr_scene_node *src,
 		}
 	}
 	return 1;
+}
+
+static struct clipped_region
+closeanim_scale_clip(const struct clipped_region *c, double k)
+{
+	struct clipped_region r = *c;
+
+	r.area.x = (int)lround(c->area.x * k);
+	r.area.y = (int)lround(c->area.y * k);
+	r.area.width = (int)lround(c->area.width * k);
+	r.area.height = (int)lround(c->area.height * k);
+	r.corner_radius = (int)lround(c->corner_radius * k);
+	return r;
 }
 
 static void
@@ -2732,16 +2790,38 @@ closeanim_apply(CloseAnim *a, double k, double alpha)
 
 		if (cn->type == WLR_SCENE_NODE_RECT) {
 			float col[4];
+			struct wlr_scene_rect *r = wlr_scene_rect_from_node(cn->node);
 			for (j = 0; j < 4; j++)
 				col[j] = cn->color[j] * (float)alpha;
-			wlr_scene_rect_set_size(wlr_scene_rect_from_node(cn->node),
+			wlr_scene_rect_set_size(r,
 				MAX(0, ex - cn->sx), MAX(0, ey - cn->sy));
-			wlr_scene_rect_set_color(wlr_scene_rect_from_node(cn->node), col);
+			wlr_scene_rect_set_color(r, col);
+			if (cn->radius || !wlr_box_empty(&cn->clip.area)) {
+				wlr_scene_rect_set_corner_radius(r,
+					(int)lround(cn->radius * k), r->corners);
+				wlr_scene_rect_set_clipped_region(r,
+					closeanim_scale_clip(&cn->clip, k));
+			}
+		} else if (cn->type == WLR_SCENE_NODE_SHADOW) {
+			float col[4];
+			struct wlr_scene_shadow *sh = wlr_scene_shadow_from_node(cn->node);
+			for (j = 0; j < 4; j++)
+				col[j] = cn->color[j] * (float)alpha;
+			wlr_scene_shadow_set_size(sh,
+				MAX(0, ex - cn->sx), MAX(0, ey - cn->sy));
+			wlr_scene_shadow_set_color(sh, col);
+			wlr_scene_shadow_set_corner_radius(sh, (int)lround(cn->radius * k));
+			wlr_scene_shadow_set_blur_sigma(sh, (float)(cn->sigma * k));
+			wlr_scene_shadow_set_clipped_region(sh,
+				closeanim_scale_clip(&cn->clip, k));
 		} else if (cn->type == WLR_SCENE_NODE_BUFFER) {
 			struct wlr_scene_buffer *b = wlr_scene_buffer_from_node(cn->node);
 			wlr_scene_buffer_set_dest_size(b,
 				MAX(1, ex - cn->sx), MAX(1, ey - cn->sy));
 			wlr_scene_buffer_set_opacity(b, cn->opacity * (float)alpha);
+			if (cn->radius)
+				wlr_scene_buffer_set_corner_radius(b,
+					MAX(1, (int)lround(cn->radius * k)), b->corners);
 		}
 	}
 }
@@ -3649,6 +3729,8 @@ rendermon(struct wl_listener *listener, void *data)
 	if (fabs(m->zoom_scale - 1.0) > 1e-5)
 		zoom_apply(m);
 
+	fx_frame(m);
+
 	if (!wlr_scene_output_build_state(m->scene_output, &pending, NULL))
 		goto skip;
 	if (!wlr_output_commit_state(m->wlr_output, &pending))
@@ -3950,6 +4032,7 @@ livecolors_load(void)
 			wlr_scene_rect_set_color(m->fullscreen_bg, fullscreen_bg);
 		if (m->wp_bg)
 			wlr_scene_rect_set_color(m->wp_bg, wallpaper_bgcolor);
+		fx_wallpaper_changed(m);
 	}
 	sel = selmon ? focustop(selmon) : NULL;
 	wl_list_for_each(c, &clients, link) {
@@ -4036,13 +4119,17 @@ setup(void)
 	scene = wlr_scene_create();
 	root_bg = wlr_scene_rect_create(&scene->tree, 0, 0, rootcolor);
 	wallpaper_layer = wlr_scene_tree_create(&scene->tree);
+	fx_blur_layer = wlr_scene_tree_create(&scene->tree);
+	fx_init();
 	for (i = 0; i < NUM_LAYERS; i++)
 		layers[i] = wlr_scene_tree_create(&scene->tree);
 	drag_icon = wlr_scene_tree_create(&scene->tree);
 	wlr_scene_node_place_below(&drag_icon->node, &layers[LyrBlock]->node);
 
-	if (!(drw = wlr_renderer_autocreate(backend)))
-		die("couldn't create renderer");
+	/* scenefx draws the scene with its own GLES2 renderer (blur, rounded
+	 * corners, shadows); there is no Vulkan or pixman fallback. */
+	if (!(drw = fx_renderer_create(backend)))
+		die("couldn't create the scenefx (GLES2) renderer");
 	wl_signal_add(&drw->events.lost, &gpu_reset);
 
 	wlr_renderer_init_wl_shm(drw, dpy);
@@ -4954,6 +5041,7 @@ unmapnotify(struct wl_listener *listener, void *data)
 		waiting_geo_client = NULL;
 
 	wlr_scene_node_destroy(&c->scene->node);
+	c->shadow = NULL;
 	printstatus();
 	motionnotify(0, NULL, 0, 0, 0, 0);
 }
@@ -6315,6 +6403,8 @@ zoom_update_scene_client(Client *c)
 		wlr_scene_node_for_each_buffer(&c->scene_surface->node, geoanim_scale_buffers, c);
 	else if (fabs(s - 1.0) >= 1e-9 && !c->isfullscreen)
 		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
+
+	fx_client_update(c, gw, gh, ob_s, ib_s, c->isfullscreen ? 1.0 : s);
 }
 
 void

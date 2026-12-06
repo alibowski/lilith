@@ -42,8 +42,11 @@ arch/artix package names, adjust for your distro:
 
 ```
 base-devel wlroots0.19 libinput libxkbcommon libdrm fcft pixman
-xorg-server-xwayland xcb-util-wm
+xorg-server-xwayland xcb-util-wm scenefx0.4 (0.4.x, the wlroots 0.19 line)
 ```
+
+scenefx replaces the wlroots scene graph and renderer (GLES2 only) and
+gives lilith blur, rounded corners and shadows (`src/fx.h`).
 
 then:
 
