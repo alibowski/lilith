@@ -1,54 +1,26 @@
-/*
- * Window controls and minimise.
- *
- * Window controls: a small pill with three round buttons (minimise,
- * maximise, close) at the top-right corner of a window. It is hidden until
- * the pointer comes near the window's top edge, then fades in; it moves and
- * scales with the window (canvas pan, zoom, animations) and is never shown
- * on fullscreen windows. Only windows lilith decorates get one (server-side
- * decorations, X11): client-decorated windows already draw their own
- * buttons. Left click: minimise / maximise into the free space (as
- * togglefillmax) / close; Shift+click or right click on the middle button
- * toggles fullscreen.
- *
- * The pill is one small buffer per look (hovered button x maximised), drawn
- * once in software and shared by every window: scene buffers only point at
- * it. They are redrawn when the live palette changes.
- *
- * Minimise: a minimised window is hidden, unfocusable and left out of focus
- * glides, fill-maximise and overview (VISIBLEON is false for it), but keeps
- * moving with the canvas so it comes back where it was. It shrinks and
- * fades into the top centre of its monitor, and grows back out of it when
- * restored.
- */
-
 enum { WinctlMin, WinctlMax, WinctlClose, WinctlNum };
 enum { WinctlNone = -1, WinctlPill = -2 };
 
-/* pill layout at zoom 1, in px */
-#define WINCTL_D      14  /* button diameter */
-#define WINCTL_GAP     6  /* between buttons */
-#define WINCTL_PAD     5  /* pill edge to first/last button */
-#define WINCTL_MARGIN  8  /* window edge to pill */
+#define WINCTL_D      14
+#define WINCTL_GAP     6
+#define WINCTL_PAD     5
+#define WINCTL_MARGIN  8
 #define WINCTL_H      (WINCTL_D + 2 * WINCTL_PAD)
 #define WINCTL_W      (WINCTL_NUM_W)
 #define WINCTL_NUM_W  (2 * WINCTL_PAD + WinctlNum * WINCTL_D + (WinctlNum - 1) * WINCTL_GAP)
 
-static struct wlr_buffer *winctl_bufs[2][WinctlNum + 1]; /* [maximised][hovered + 1] */
-static Client *winctl_hover;   /* window whose pill is (fading) in */
-static int winctl_fades;       /* pills currently fading */
-static int winctl_grab;        /* a press on a pill: swallow its release */
+static struct wlr_buffer *winctl_bufs[2][WinctlNum + 1];
+static Client *winctl_hover;
+static int winctl_fades;
+static int winctl_grab;
 static uint64_t winctl_minseq;
 
 static void winctl_minimize(Client *c);
 static void winctl_restore(Client *c);
 
-/* --- drawing --------------------------------------------------------- */
-
 static float
 winctl_cov(float d)
 {
-	/* signed distance (px, negative inside) to pixel coverage */
 	return d <= -0.5f ? 1.0f : d >= 0.5f ? 0.0f : 0.5f - d;
 }
 
@@ -64,7 +36,6 @@ winctl_seg(float px, float py, float ax, float ay, float bx, float by)
 	return sqrtf(wx * wx + wy * wy);
 }
 
-/* signed distance to a box of half size (hx, hy) with corner radius r */
 static float
 winctl_rbox(float px, float py, float hx, float hy, float r)
 {
@@ -74,7 +45,6 @@ winctl_rbox(float px, float py, float hx, float hy, float r)
 	return sqrtf(ox * ox + oy * oy) + fminf(fmaxf(qx, qy), 0.0f) - r;
 }
 
-/* premultiplied "over" of colour col (straight alpha a) at coverage cov */
 static void
 winctl_over(float dst[4], const float col[4], float a, float cov)
 {
@@ -89,14 +59,13 @@ winctl_over(float dst[4], const float col[4], float a, float cov)
 static float
 winctl_glyph(int b, int maxed, float x, float y)
 {
-	const float t = 0.75f; /* half stroke */
+	const float t = 0.75f;
 	float h;
 
 	switch (b) {
 	case WinctlMin:
 		return winctl_seg(x, y, -3.5f, 0.0f, 3.5f, 0.0f) - t;
 	case WinctlMax:
-		/* a square; a smaller one while maximised (click to restore) */
 		h = maxed ? 2.3f : 3.3f;
 		return fabsf(winctl_rbox(x, y, h, h, 0.8f)) - 0.6f;
 	default:
@@ -126,7 +95,6 @@ winctl_draw(int maxed, int hot)
 			float fx = x + 0.5f, fy = y + 0.5f;
 
 			memset(px, 0, sizeof(px));
-			/* the pill, with a faint light rim */
 			d = winctl_rbox(fx - WINCTL_W / 2.0f, fy - WINCTL_H / 2.0f,
 					WINCTL_W / 2.0f, WINCTL_H / 2.0f, WINCTL_H / 2.0f);
 			winctl_over(px, pill, 0.9f, winctl_cov(d));
@@ -142,7 +110,6 @@ winctl_draw(int maxed, int hot)
 					continue;
 				g = winctl_cov(winctl_glyph(b, maxed, bx, by)) * c;
 				if (b == WinctlClose) {
-					/* the cross only shows clearly on hover */
 					winctl_over(px, cl, hot == b ? 1.0f : 0.8f, c);
 					if (hot == b)
 						winctl_over(px, fg, 0.3f, c);
@@ -175,8 +142,6 @@ winctl_buf(int maxed, int hot)
 	return *b;
 }
 
-/* --- placement and hover --------------------------------------------- */
-
 static bool
 winctl_no_input(struct wlr_scene_buffer *buf, double *sx, double *sy)
 {
@@ -200,7 +165,6 @@ winctl_eligible(Client *c)
 			== WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
 }
 
-/* The pill's box in layout coordinates; 0 if the window is too small. */
 static int
 winctl_box(Client *c, struct wlr_box *b)
 {
@@ -217,7 +181,6 @@ winctl_box(Client *c, struct wlr_box *b)
 			&& c->vis.height >= b->height + 2 * margin;
 }
 
-/* Which part of c's pill is at (x, y): a button, WinctlPill or WinctlNone. */
 static int
 winctl_hit(Client *c, double x, double y)
 {
@@ -245,7 +208,6 @@ winctl_look(Client *c, int hot)
 	}
 }
 
-/* Position c's pill for its current on-screen box (zoom_update_scene_client). */
 static void
 winctl_place(Client *c)
 {
@@ -295,7 +257,6 @@ winctl_fade(Client *c, int on)
 		wlr_output_schedule_frame(c->mon->wlr_output);
 }
 
-/* Hide c's pill at once (minimise, unmap). */
 static void
 winctl_hide(Client *c)
 {
@@ -346,12 +307,6 @@ winctl_step(Monitor *m)
 		wlr_output_schedule_frame(m->wlr_output);
 }
 
-/*
- * Pointer moved to (x, y) over window c (NULL: none). Shows the pill of a
- * window whose top edge the pointer is near, highlights the hovered button.
- * Returns 1 if the pointer is on a pill (the window then gets no pointer
- * focus there).
- */
 static int
 winctl_motion(Client *c, double x, double y)
 {
@@ -381,8 +336,6 @@ winctl_motion(Client *c, double x, double y)
 	return hit != WinctlNone;
 }
 
-/* A button press at the cursor: act on a pill button. Returns 1 if the press
- * landed on a pill (and must not reach the window). */
 static int
 winctl_press(uint32_t button, uint32_t mods)
 {
@@ -417,7 +370,6 @@ winctl_press(uint32_t button, uint32_t mods)
 	return 1;
 }
 
-/* Live palette changed: redraw the pill looks. */
 static void
 winctl_recolor(void)
 {
@@ -451,7 +403,6 @@ winctl_cleanup(void)
 				wlr_buffer_drop(winctl_bufs[i][j]);
 }
 
-/* c is going away: forget its pill (destroyed with its scene). */
 static void
 winctl_unmap(Client *c)
 {
@@ -459,9 +410,6 @@ winctl_unmap(Client *c)
 	c->ctl = NULL;
 }
 
-/* --- minimise -------------------------------------------------------- */
-
-/* Offset from c's centre to the top centre of its monitor (screen px). */
 static void
 winctl_bar_offset(Client *c, int *dx, int *dy)
 {
@@ -515,7 +463,7 @@ winctl_restore(Client *c)
 	c->minimized = 0;
 	if (!ONVIEW(c, m) && (c->tags & TAGMASK)) {
 		selmon = m;
-		arg.ui = c->tags & TAGMASK & -(c->tags & TAGMASK); /* lowest tag */
+		arg.ui = c->tags & TAGMASK & -(c->tags & TAGMASK);
 		view(&arg);
 	}
 	arrange(m);
@@ -525,7 +473,6 @@ winctl_restore(Client *c)
 	printstatus();
 }
 
-/* Glide the canvas to c if it is not entirely on screen. */
 static void
 winctl_reveal(Client *c)
 {
@@ -537,8 +484,6 @@ winctl_reveal(Client *c)
 		pantoclient(c);
 }
 
-/* Super+Shift+M: bring back the most recently minimised window (preferring
- * the focused monitor), gliding the canvas to it if it is off screen. */
 void
 restoreminimized(const Arg *arg)
 {
@@ -564,7 +509,6 @@ minimizeclient(const Arg *arg)
 	winctl_minimize(focustop(selmon));
 }
 
-/* xdg_toplevel.set_minimized / X11 iconify (e.g. a client-side titlebar). */
 static void
 minimizenotify(struct wl_listener *listener, void *data)
 {

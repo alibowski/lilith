@@ -23,14 +23,6 @@ static int log_level = WLR_SILENT;
 #include "config/config_bar.h"  /* status bar layout, modules, colors */
 #include "config/config_input.h"  /* keyboard, touchpad, tablet settings */
 
-/* Per-window rules, applied when a window is mapped. Every matching rule is
- * applied, in order.
- * Fields: { app_id substring (NULL = any), title substring (NULL = any),
- *           tag mask (0 = keep current tags), floating (1/0),
- *           monitor index (-1 = focused monitor),
- *           center (1 = open floating at its own size in the middle of the
- *           screen instead of waiting for a spawn region; optional) }
- * The first entry matches every window and keeps the defaults. */
 static const Rule rules[] = {
 	{ NULL,               NULL,       0,            0,           -1 },
 };

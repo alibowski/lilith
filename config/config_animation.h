@@ -32,20 +32,14 @@
 #define canvasduration 0.7  /* length of the canvas pan animation */
 #define canvasbezier ".28,.67,.28,1.04"  /* easing curve of the canvas pan animation */
 
-/* --- Focus glide: focusdir / focusstackcenter pan the canvas so the newly
- *     focused window ends up centred (other windows slide off the edges) --- */
-#define focusglide 1  /* 1 = animate, 0 = jump */
-#define focusglideduration 0.35  /* length of the glide */
-#define focusglidebezier ".22,.8,.24,1"  /* easing curve of the glide (ease-out) */
+#define focusglide 1
+#define focusglideduration 0.35
+#define focusglidebezier ".22,.8,.24,1"
 
-/* --- Move/resize animation: programmatic geometry changes (togglefillmax,
- *     client maximise requests, fullscreen on/off, keyboard move/resize)
- *     glide to the new box; mouse drags always follow the cursor 1:1.
- *     The client is configured once and its buffer is stretched meanwhile. --- */
-#define animatemove    1  /* 1 = enabled, 0 = windows jump to their new geometry */
-#define moveduration   0.3  /* animation length */
-#define movebezier     ".05,.9,.2,1"  /* easing curve: fast start, long soft landing */
-#define animatekeymove 1  /* 1 = also animate keyboard move/resize steps */
+#define animatemove    1
+#define moveduration   0.3
+#define movebezier     ".05,.9,.2,1"
+#define animatekeymove 1
 
 /* --- Window close animation: the window shrinks and fades out --- */
 #define animateclose   1  /* 1 = enabled, 0 = windows vanish instantly */
@@ -60,7 +54,7 @@
 #define openbezier    ".28,.67,.28,1.04"  /* easing curve */
 #define openscale     0.8  /* starting size relative to the final size */
 #define openalpha     0.0  /* starting opacity (0.0 = fully transparent) */
-#define openalphaend  0.0  /* fraction of openduration after which the window is fully opaque (linear fade); 0 = fade follows openbezier */
+#define openalphaend  0.0
 
 /* --- Canvas zoom --- */
 #define ZOOMMIN 0.3  /* smallest allowed zoom factor (0.3 = 30%); also used to warn when the wallpaper is too small */
@@ -71,16 +65,7 @@
 #define movecanvasmouse_multiplier_is_affected_by_zoom 0  /* 1 = mouse canvas dragging is divided by the zoom factor, 0 = raw pointer distance */
 #define ZOOM_IN_TOWARDS_CURSOR 0  /* reserved: not read by the current code (zoom is anchored at the center of the monitor) */
 #define ZOOM_OUT_TOWARDS_CURSOR 0  /* reserved: not read by the current code (zoom is anchored at the center of the monitor) */
-/* Text when zoomed out: windows are drawn from their 1x buffer, shrunk
- * smoothly (from box-filtered halved copies below 50%), so text stays
- * clean and keeps its layout.  zoomclientscale 1 instead asks clients
- * that support wp_fractional_scale_v1 to re-render at output scale x zoom
- * once the zoom settles: sharper in GTK4 and Chromium, but terminals that
- * lay text out on a pixel grid (foot, kitty, Alacritty...) then change
- * their number of columns and rows, reflowing at every zoom change, and
- * tiny fonts get hinted into blocky glyphs.  All four have built-in
- * defaults and may be left out. */
-#define zoomclientscale 0  /* 1 = ask clients to render at the zoomed size, 0 = always shrink their 1x buffer */
-#define zoomclientscalemin 0.25  /* never ask clients to render below this zoom (the rest is downscaled) */
-#define zoomsettlems 120  /* ms the zoom must stay still before clients are asked to re-render */
-#define zoomnearest 0  /* filter for scaled windows: 0 = bilinear (smooth), 1 = nearest (sharp but drops pixel rows, garbling text) */
+#define zoomclientscale 0
+#define zoomclientscalemin 0.25
+#define zoomsettlems 120
+#define zoomnearest 0

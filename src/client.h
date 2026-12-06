@@ -297,8 +297,6 @@ client_send_close(Client *c)
 static inline void
 client_set_border_color(Client *c, const float inner[static 4], const float outer[static 4])
 {
-	/* Config colours have straight alpha, scene rects want premultiplied
-	 * colours: without this a translucent border is drawn additively. */
 	const float in[4] = { inner[0] * inner[3], inner[1] * inner[3],
 		inner[2] * inner[3], inner[3] };
 	const float out[4] = { outer[0] * outer[3], outer[1] * outer[3],

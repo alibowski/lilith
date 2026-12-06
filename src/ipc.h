@@ -1,17 +1,3 @@
-/*
- * Tiny file-based IPC for external bars (e.g. a Quickshell notch).
- *
- *   $LILITH_IPC_DIR/state.json  rewritten atomically on every printstatus()
- *   $LILITH_IPC_DIR/cmd         FIFO, newline-separated commands:
- *       view N | toggleview N | tag N        (N in 1..TAGCOUNT)
- *       focus ID                             (ID from state.json "clients";
- *                                             restores it if minimised)
- *       minimize [ID] | restore [ID]         (focused window / last minimised)
- *       killclient | zoomfit | homecanvas | togglebar | togglefullscreen
- *
- * LILITH_IPC_DIR defaults to $XDG_RUNTIME_DIR/lilith.
- * Define LILITH_IPC to 0 in config.h to compile it out.
- */
 #ifndef LILITH_IPC
 #define LILITH_IPC 1
 #endif
@@ -25,7 +11,7 @@ static int ipc_fd = -1;
 static struct wl_event_source *ipc_src;
 static char ipc_buf[512];
 static size_t ipc_len;
-static char *ipc_state;       /* last state.json written, to skip no-op rewrites */
+static char *ipc_state;
 static size_t ipc_statelen;
 
 static int ipc_event(int fd, uint32_t mask, void *data);
@@ -76,12 +62,12 @@ ipc_focus(unsigned long id)
 			continue;
 		selmon = c->mon;
 		if (c->minimized) {
-			winctl_restore(c); /* views its tag and focuses it */
+			winctl_restore(c);
 			pantoclient(c);
 			return;
 		}
 		if (!VISIBLEON(c, c->mon) && (c->tags & TAGMASK)) {
-			arg.ui = c->tags & TAGMASK & -(c->tags & TAGMASK); /* lowest tag */
+			arg.ui = c->tags & TAGMASK & -(c->tags & TAGMASK);
 			view(&arg);
 		}
 		focusclient(c, 1);
@@ -173,10 +159,9 @@ ipc_event(int fd, uint32_t mask, void *data)
 			ipc_len -= nl + 1 - ipc_buf;
 			memmove(ipc_buf, nl + 1, ipc_len + 1);
 		}
-		if (ipc_len == sizeof(ipc_buf) - 1) /* overlong line: drop it */
+		if (ipc_len == sizeof(ipc_buf) - 1)
 			ipc_len = 0;
 	}
-	/* n == 0: last writer closed (EOF); reopen so we don't spin on HUP */
 	if (n == 0 || (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))) {
 		ipc_close();
 		ipc_open();
@@ -203,7 +188,7 @@ ipc_init(void)
 	}
 	snprintf(path, sizeof(path), "%s/cmd", ipc_dir);
 	if (stat(path, &st) == 0 && !S_ISFIFO(st.st_mode))
-		unlink(path); /* e.g. a plain file left by a stray `echo > cmd` */
+		unlink(path);
 	if (mkfifo(path, 0600) < 0 && errno != EEXIST)
 		return;
 	ipc_open();
@@ -303,8 +288,6 @@ ipc_writestate(void)
 		return;
 	}
 
-	/* printstatus() runs on every focus, title and arrange change; only
-	 * touch the file (and wake its watchers) when the state differs. */
 	if (ipc_state && len == ipc_statelen && !memcmp(buf, ipc_state, len)) {
 		free(buf);
 		return;

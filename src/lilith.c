@@ -82,8 +82,6 @@
 #define MAX(A, B)               ((A) > (B) ? (A) : (B))
 #define MIN(A, B)               ((A) < (B) ? (A) : (B))
 #define CLEANMASK(mask)         (mask & ~WLR_MODIFIER_CAPS)
-/* ONVIEW: on a tag shown on M (it moves with the canvas); VISIBLEON: also
- * not minimised, i.e. actually shown, focusable and laid out */
 #define ONVIEW(C, M)            ((M) && (C)->mon == (M) && ((C)->tags & (M)->tagset[(M)->seltags]))
 #define VISIBLEON(C, M)         (ONVIEW(C, M) && !(C)->minimized)
 #define LENGTH(X)               (sizeof X / sizeof X[0])
@@ -123,7 +121,7 @@ typedef struct {
 
 	struct wlr_scene_rect *inner_border[4];
 	struct wlr_scene_rect *outer_border[4];
-	struct wlr_scene_shadow *shadow; /* fx.h, NULL unless windowshadow */
+	struct wlr_scene_shadow *shadow;
 	struct wlr_scene_buffer *rim[4];
 
 	struct wlr_scene_tree *scene_surface;
@@ -158,7 +156,7 @@ typedef struct {
 	unsigned int obw;
 	uint32_t tags;
 	int isfloating, isurgent, isfullscreen, isfakefullscreen;
-	int iscentered; /* a rule asked to open it centred, without a spawn region */
+	int iscentered;
 	uint32_t resize;
 	int saved_cx, saved_cy;
 	int saved_cw, saved_ch;
@@ -171,25 +169,18 @@ typedef struct {
 	int opening;
 	int was_vis;
 	struct wlr_scene_tree *open_tree;
-	/* togglefillmax: geometry before filling and the filled geometry,
-	 * both relative to the tag's canvas offset so panning keeps them valid */
 	int fillmax;
 	struct wlr_box fill_prev, fill_geom;
-	unsigned int id; /* stable, for IPC */
-	/* geometry animation: vis is the on-screen box last shown (layout
-	 * coordinates, borders included); while geoanim is set the window is
-	 * drawn between ga_from and its real place, see geoanim_begin() */
+	unsigned int id;
 	int geoanim;
 	int ga_bwp;
 	uint64_t ga_start;
 	struct wlr_box vis, ga_from;
-	/* minimise (winctl.h): hidden, unfocusable, left out of layout */
 	int minimized;
-	uint64_t min_seq; /* order of minimising, newest restored first */
+	uint64_t min_seq;
 	struct wl_listener minimize;
-	/* window controls pill (winctl.h), created on first hover */
 	struct wlr_scene_buffer *ctl;
-	double ctl_a, ctl_a0; /* opacity now, at the start of the fade */
+	double ctl_a, ctl_a0;
 	int ctl_on, ctl_fading, ctl_variant;
 	uint64_t ctl_ms;
 } Client;
@@ -229,7 +220,7 @@ typedef struct {
 	struct wlr_scene_layer_surface_v1 *scene_layer;
 	struct wl_list link;
 	int mapped;
-	int fxblur; /* namespace is in blur_layer_namespaces (fx.h) */
+	int fxblur;
 	struct wlr_layer_surface_v1 *layer_surface;
 
 	struct wl_listener destroy;
@@ -276,12 +267,11 @@ struct Monitor {
 	double zoom_start_scale;
 	double zoom_start_pan_x, zoom_start_pan_y;
 	int zoom_popups_dirty;
-	/* zoomfit toggle: view to return to on the next zoomfit */
 	int fit_active, fit_tag;
 	double fit_scale, fit_prev_scale, fit_prev_pan_x, fit_prev_pan_y;
 	int fit_dx, fit_dy, fit_cx, fit_cy;
-	double zoom_client_scale; /* zoom factor clients were last asked to render at */
-	double zoom_settle_pending; /* zoom factor the settle timer was armed for, 0 = idle */
+	double zoom_client_scale;
+	double zoom_settle_pending;
 	struct wl_event_source *zoom_settle;
 	double pan_off_x, pan_off_y;
 	double pan_from_x, pan_from_y;
@@ -297,13 +287,13 @@ struct Monitor {
 	struct wlr_scene_tree *wp_wipe;
 	struct wlr_scene_buffer **wp_pieces;
 	int wp_npieces;
-	struct wlr_box wp_gbox[2];   /* old backdrop and image as placed: monitor-local dest */
-	struct wlr_fbox wp_gsrc[2];  /* and source box, for the wipe pieces */
+	struct wlr_box wp_gbox[2];
+	struct wlr_fbox wp_gsrc[2];
 	int wp_valid, wp_warned;
 	double wp_zoom, wp_scale, wp_tx, wp_ty;
 	struct wlr_box wp_box;
 	double wp_k, wp_ox, wp_oy;
-	struct wlr_scene_optimized_blur *blur_node; /* fx.h: cached wallpaper blur */
+	struct wlr_scene_optimized_blur *blur_node;
 	int blur_stale;
 	struct wlr_scene_buffer *bar_scene;
 	struct wlr_box bar_area;
@@ -358,7 +348,7 @@ typedef struct {
 	uint32_t tags;
 	int isfloating;
 	int monitor;
-	int center; /* 1 = open floating at its own size, centred on screen */
+	int center;
 } Rule;
 
 typedef struct {
@@ -725,19 +715,13 @@ static struct wlr_xwayland *xwayland;
 #define SCROLL_UP 0x14b
 #define SCROLL_DOWN 0x14c
 
-/* Live colours: a config may bind its colour arrays to keys of a plain-text
- * palette file ("key RRGGBB" per line, e.g. rendered by pywal). When
- * LIVECOLORS_FILE is defined, lilith loads the file at startup and reloads it
- * whenever it is rewritten, recolouring borders, background and bar in place. */
 typedef struct {
-	const char *key;   /* palette key, e.g. "background", "color4" */
-	float *f;          /* float[4] RGBA target, or NULL */
-	uint32_t *u;       /* 0xRRGGBBAA target, or NULL */
-	uint8_t alpha;     /* alpha applied to the loaded colour */
+	const char *key;
+	float *f;
+	uint32_t *u;
+	uint8_t alpha;
 } LiveColor;
 
-/* Window controls pill colours (winctl.h); a config may bind them to the
- * live palette (background, foreground, urgent). */
 static float wincontrols_bg[4]    = { 0.12f, 0.12f, 0.14f, 1.0f };
 static float wincontrols_fg[4]    = { 0.88f, 0.88f, 0.88f, 1.0f };
 static float wincontrols_close[4] = { 0.88f, 0.42f, 0.46f, 1.0f };
@@ -768,14 +752,10 @@ static struct wlr_scene_rect *spawnregion_border[8] = {NULL, NULL, NULL, NULL, N
 #define zoomsettlems 120
 #endif
 
-/* Focus glide (focusdir, focusstackcenter): the canvas pans so the newly
- * focused window ends up centred. Falls back to the canvas pan settings. */
 #ifndef focusglide
 #define focusglide animatecanvas
 #endif
 
-/* Window open: fraction of openduration after which the window is fully
- * opaque (linear ramp); 0 = opacity follows openbezier like the scale. */
 #ifndef openalphaend
 #define openalphaend 0.0
 #endif
@@ -786,8 +766,6 @@ static struct wlr_scene_rect *spawnregion_border[8] = {NULL, NULL, NULL, NULL, N
 #define focusglidebezier canvasbezier
 #endif
 
-/* Move/resize animation for programmatic geometry changes (togglefillmax,
- * fullscreen, keyboard move/resize); interactive drags are never animated. */
 #ifndef animatemove
 #define animatemove 1
 #endif
@@ -801,10 +779,8 @@ static struct wlr_scene_rect *spawnregion_border[8] = {NULL, NULL, NULL, NULL, N
 #define animatekeymove animatemove
 #endif
 
-/* Minimise: the window shrinks and fades into the top centre of its monitor
- * (where the bar/notch is); restoring plays it backwards, decelerating. */
 #ifndef minimizeduration
-#define minimizeduration 0.2  /* 0 = no animation */
+#define minimizeduration 0.2
 #endif
 #ifndef minimizebezier
 #define minimizebezier ".3,0,.8,.15"
@@ -816,15 +792,11 @@ static struct wlr_scene_rect *spawnregion_border[8] = {NULL, NULL, NULL, NULL, N
 #define minimizescale 0.2
 #endif
 
-/* Window controls (winctl.h): a pill of three round buttons (minimise,
- * maximise, close) that fades in at the top-right corner of a window while
- * the pointer is near its top edge. Only for windows lilith decorates
- * (server-side decorations, X11); client-decorated windows keep their own. */
 #ifndef wincontrols
 #define wincontrols 1
 #endif
 #ifndef wincontrols_zone
-#define wincontrols_zone 44  /* px from the top edge that reveal the pill */
+#define wincontrols_zone 44
 #endif
 #ifndef wincontrols_fadein
 #define wincontrols_fadein 0.12
@@ -885,9 +857,6 @@ applyrules(Client *c)
 	setmon(c, mon, newtags);
 }
 
-/* Open c floating at its own size, centred on the visible part of its
- * monitor's work area (also when zoomed), instead of waiting for a spawn
- * region to be drawn. */
 void
 placecentered(Client *c)
 {
@@ -906,7 +875,6 @@ placecentered(Client *c)
 		cy = (cy - m->zoom_pan_y) / s;
 	}
 	geo.x = (int)lround(cx - geo.width / 2.0);
-	/* taller than the work area: keep its top (title, tabs) on screen */
 	geo.y = geo.height * s > m->w.height
 			? (int)lround(cy - m->w.height / (2.0 * s))
 			: (int)lround(cy - geo.height / 2.0);
@@ -1088,10 +1056,6 @@ arrangelayers(Monitor *m)
 	for (i = 3; i >= 0; i--)
 		arrangelayer(m, &m->layers[i], &usable_area, 0);
 
-	/* A layer that held the keyboard exclusively but has since dropped it
-	 * while staying mapped (the shell's notch after the launcher closes):
-	 * hand the keyboard back, otherwise focusclient() keeps refusing every
-	 * window until some layer happens to unmap. */
 	for (i = 0; i < 4 && exclusive_focus; i++) {
 		wl_list_for_each(l, &m->layers[i], link) {
 			if (l != exclusive_focus)
@@ -1147,10 +1111,6 @@ axisnotify(struct wl_listener *listener, void *data)
 		return;
 	}
 
-	/* Touchpad (finger) scrolling sends many small deltas: a zoom step per
-	 * event made it jumpy. On empty canvas it pans instead (like dragging
-	 * the canvas); with Super it zooms smoothly around the cursor. Mouse
-	 * wheels keep the scroll bindings below. */
 	if (event->source == WL_POINTER_AXIS_SOURCE_FINGER && !locked) {
 		Monitor *m = xytomon(cursor->x, cursor->y);
 		if (m && CLEANMASK(mods) == CLEANMASK(MODKEY)) {
@@ -1276,7 +1236,6 @@ buttonpress(struct wl_listener *listener, void *data)
 		keyboard = wlr_seat_get_keyboard(seat);
 		mods = keyboard ? wlr_keyboard_get_modifiers(keyboard) : 0;
 
-		/* window controls pill (winctl.h) */
 		if (winctl_press(event->button, mods))
 			return;
 
@@ -1293,7 +1252,6 @@ buttonpress(struct wl_listener *listener, void *data)
 		break;
 	case WL_POINTER_BUTTON_STATE_RELEASED:
 		if (winctl_grab) {
-			/* the press went to a window control */
 			winctl_grab = 0;
 			cursor_mode = CurNormal;
 			return;
@@ -1871,9 +1829,6 @@ createnotify(struct wl_listener *listener, void *data)
 	LISTEN(&toplevel->events.set_title, &c->set_title, updatetitle);
 }
 
-/* Touchpad gestures on the canvas. A pinch that starts over empty canvas
- * (or anywhere with Super held) zooms the canvas continuously around the
- * cursor; over a window it goes to the app (browser zoom etc.). */
 static int pinch_canvas;
 static Monitor *pinch_mon;
 static double pinch_start_scale = 1.0;
@@ -2249,7 +2204,7 @@ focusclient(Client *c, int lift)
 		return;
 
 	if (c && c->minimized) {
-		winctl_restore(c); /* clears minimized, then focuses c */
+		winctl_restore(c);
 		return;
 	}
 
@@ -2280,9 +2235,6 @@ focusclient(Client *c, int lift)
 					&old_l->scene->node, &unused_lx, &unused_ly)
 				&& old_l->layer_surface->current.layer >= ZWLR_LAYER_SHELL_V1_LAYER_TOP
 				&& old_l->layer_surface->current.keyboard_interactive) {
-			/* a panel that still wants the keyboard keeps it; one that
-			 * dropped it (the notch after the launcher closes) must not
-			 * hold it forever just because it stays on screen */
 			return;
 		} else if (old_c && old_c == exclusive_focus && client_wants_focus(old_c)) {
 			return;
@@ -2354,8 +2306,6 @@ focusstackcenter(const Arg *arg)
 		glidetoclient(selmon, c);
 }
 
-/* glide the canvas so c ends up in the centre of the (zoomed) view
- * (used by the IPC "focus ID" command) */
 void
 pantoclient(Client *c)
 {
@@ -2380,7 +2330,6 @@ focusdir(const Arg *arg)
 		scx = sel->geom.x + sel->geom.width / 2.0;
 		scy = sel->geom.y + sel->geom.height / 2.0;
 	} else {
-		/* nothing focused: search from the centre of the screen */
 		s = fabs(m->zoom_scale) < 1e-9 ? 1.0 : m->zoom_scale;
 		scx = ((m->w.x + m->w.width  / 2.0) - m->zoom_pan_x) / s;
 		scy = ((m->w.y + m->w.height / 2.0) - m->zoom_pan_y) / s;
@@ -2416,8 +2365,6 @@ focusdir(const Arg *arg)
 		glidetoclient(selmon, c);
 }
 
-/* Pan the canvas (eased, see focusglide*) so that c ends up in the centre of
- * the monitor's usable area, taking the current zoom into account. */
 void
 glidetoclient(Monitor *m, Client *c)
 {
@@ -2524,12 +2471,6 @@ inputdevice(struct wl_listener *listener, void *data)
 	updatecapabilities();
 }
 
-/* We always advertise a pointer (the cursor exists even without a mouse);
- * a keyboard is advertised as soon as a physical keyboard or a virtual one
- * (zwp_virtual_keyboard_v1, e.g. wtype) exists. Virtual devices never pass
- * through inputdevice(), so their handlers call this too: without it a
- * headless session with only virtual input reports capabilities 0 and
- * clients never get a wl_pointer/wl_keyboard. */
 void
 updatecapabilities(void)
 {
@@ -2688,13 +2629,6 @@ lilith_monotonic_ms(void)
 	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
-/* Geometry animation.  A programmatic move/resize (togglefillmax,
- * fullscreen, keyboard move/resize) calls geoanim_begin() before changing
- * c->geom: the window is then drawn on a box interpolated from where it was
- * on screen to where it now belongs, recomputed every frame so canvas pans
- * and zoom changes are followed.  Only the scene is touched (node position,
- * border rects, buffer dest size): the client gets its one configure from
- * resize() and whatever buffer it has is stretched to the animated box. */
 static int geoanims;
 
 static int
@@ -2715,7 +2649,6 @@ scene_buffer_natural_size(struct wlr_scene_buffer *buf, int *w, int *h)
 	return *w > 0 && *h > 0;
 }
 
-/* eased progress of c's geometry animation, or 1.0 when there is none */
 static double
 geoanim_ease(Client *c)
 {
@@ -2727,8 +2660,6 @@ geoanim_ease(Client *c)
 	return t >= 1.0 ? 1.0 : bezier_ease(movebezier, t < 0.0 ? 0.0 : t);
 }
 
-/* The window's content size the buffers were drawn for: the committed
- * xdg window geometry (the clip is widened to it while animating). */
 static void
 geoanim_content_size(Client *c, int *w, int *h)
 {
@@ -2795,8 +2726,6 @@ geoanim_set_clip(Client *c)
 #endif
 	if (c->geoanim && c->surface.xdg->geometry.width > 0
 			&& c->surface.xdg->geometry.height > 0) {
-		/* show the whole committed buffer, stretched, rather than
-		 * cropping an old larger buffer to the new size */
 		clip.width  = MAX(clip.width,  c->surface.xdg->geometry.width);
 		clip.height = MAX(clip.height, c->surface.xdg->geometry.height);
 	}
@@ -2864,7 +2793,6 @@ typedef struct {
 	float opacity;
 	float color[4];
 	int sx, sy;
-	/* fx.h effects, scaled along with the node */
 	int radius;
 	struct clipped_region clip;
 	float sigma;
@@ -2881,7 +2809,7 @@ typedef struct {
 	uint64_t start_ms;
 	int slide, dir;
 	int dx, dy;
-	int mx, my; /* drift of the centre over the animation (minimise) */
+	int mx, my;
 	double dur, dist, endalpha, k1;
 	const char *bezier;
 	int open;
@@ -3172,7 +3100,6 @@ closeanim_zoom_sync(CloseAnim *a, Monitor *m)
 	}
 }
 
-/* slide: 0 = close, 1 = tag slide/fade, 2 = tag close, 3 = minimise */
 static CloseAnim *
 closeanim_spawn(Client *c, int slide, int dir)
 {
@@ -3288,8 +3215,6 @@ closeanim_step(Monitor *m)
 			k = a->k0 + (1.0 - a->k0) * e;
 			if (k < 0.01)
 				k = 0.01;
-			/* Opacity either follows the easing curve or ramps
-			 * linearly to full at openalphaend of the duration. */
 			if (openalphaend > 0.0)
 				alpha = a->a0 + (1.0 - a->a0) * MIN(1.0, t / openalphaend);
 			else
@@ -3411,8 +3336,6 @@ openanim_reveal(Client *c)
 				VISIBLEON(c, c->mon) && c != waiting_geo_client);
 }
 
-/* Grow c in from k0 times its size and opacity a0 over dur seconds, its
- * centre drifting in from (mx, my) px away (restore from minimised). */
 static CloseAnim *
 openanim_spawn_ex(Client *c, double dur, const char *bez, double k0, double a0,
 		int mx, int my)
@@ -3447,9 +3370,6 @@ openanim_spawn_ex(Client *c, double dur, const char *bez, double k0, double a0,
 	a->my = a->dy = my;
 	closeanim_zoom_init(a, m);
 
-	/* Copy the window stretched to its box: a window placed with a spawn
-	 * region still shows the buffer it drew before it learnt its size,
-	 * which would otherwise make the copy too big to visibly grow. */
 	wlr_scene_node_for_each_buffer(&c->scene_surface->node, geoanim_scale_buffers, c);
 	if (!closeanim_copy(a, &c->scene->node, c->scene->node.parent,
 			-1, -c->scene->node.x, -c->scene->node.y) || a->n == 0) {
@@ -3626,8 +3546,6 @@ maximizenotify(struct wl_listener *listener, void *data)
 	Client *c = wl_container_of(listener, c, maximize);
 	int want;
 
-	/* Maximise means "fill the gaps" here: grow into the free space
-	 * around the window without covering its neighbours. */
 #ifdef XWAYLAND
 	if (client_is_x11(c)) {
 		if (c->mon && client_surface(c) && client_surface(c)->mapped
@@ -3797,12 +3715,8 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
 		return;
 	}
 
-	/* Find what is under the cursor only now that it has moved, so hover
-	 * and sloppy focus follow this event instead of the previous one. */
 	xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy);
 
-	/* window controls: show the pill near a window's top edge; over it,
-	 * the window itself gets no pointer events */
 	if (winctl_motion(l ? NULL : c, cursor->x, cursor->y)
 			&& (cursor_mode != CurPressed || winctl_grab)) {
 		wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
@@ -4140,7 +4054,6 @@ resize(Client *c, struct wlr_box geo, int interact)
 	bbox = interact ? &sgeom : &c->mon->w;
 
 	client_set_bounds(c, geo.width, geo.height);
-	/* (going fullscreen keeps it: leaving restores the filled box) */
 	if (c->fillmax && !c->isfullscreen && (geo.width != c->fill_geom.width
 			|| geo.height != c->fill_geom.height))
 		fillmax_clear(c);
@@ -4152,9 +4065,6 @@ resize(Client *c, struct wlr_box geo, int interact)
 	if (!c->isfloating || cursor_mode == CurResize)
 		applybounds(c, bbox);
 
-	/* Never hand wlroots a size smaller than the borders: a negative
-	 * width/height trips an assertion in wlr_xdg_toplevel_set_size and
-	 * aborts the whole compositor. */
 	c->geom.width  = MAX(1 + 2 * (int)c->bw, c->geom.width);
 	c->geom.height = MAX(1 + 2 * (int)c->bw, c->geom.height);
 
@@ -4354,7 +4264,6 @@ livecolors_load(void)
 		if (sscanf(line, "%63s %63s", key, val) != 2)
 			continue;
 		if (!strcmp(key, "wallpaper")) {
-			/* "wallpaper /path/to/image": the rest of the line is the path */
 			p = line + strspn(line, " \t");
 			p += strlen(key);
 			p += strspn(p, " \t");
@@ -4486,8 +4395,6 @@ setup(void)
 	drag_icon = wlr_scene_tree_create(&scene->tree);
 	wlr_scene_node_place_below(&drag_icon->node, &layers[LyrBlock]->node);
 
-	/* scenefx draws the scene with its own GLES2 renderer (blur, rounded
-	 * corners, shadows); there is no Vulkan or pixman fallback. */
 	if (!(drw = fx_renderer_create(backend)))
 		die("couldn't create the scenefx (GLES2) renderer");
 	wl_signal_add(&drw->events.lost, &gpu_reset);
@@ -4514,7 +4421,6 @@ setup(void)
 	wlr_data_device_manager_create(dpy);
 	wlr_export_dmabuf_manager_v1_create(dpy);
 	wlr_screencopy_manager_v1_create(dpy);
-	/* Newer screen capture (grim, Quickshell's ScreencopyView prefer it) */
 	wlr_ext_image_copy_capture_manager_v1_create(dpy, 1);
 	wlr_ext_output_image_capture_source_manager_v1_create(dpy, 1);
 	wlr_data_control_manager_v1_create(dpy);
@@ -4950,8 +4856,6 @@ togglefullscreen(const Arg *arg)
 		setfullscreen(sel, !sel->isfullscreen);
 }
 
-/* Tell an xdg client whether it is maximised (X11 windows already get the
- * maximised hint from client_set_tiled at map time). */
 static void
 fillmax_set_state(Client *c, int on)
 {
@@ -4972,7 +4876,6 @@ fillmax_clear(Client *c)
 	fillmax_set_state(c, 0);
 }
 
-/* Is c still at the geometry togglefillmax gave it? */
 int
 fillmax_active(Client *c)
 {
@@ -4987,15 +4890,6 @@ fillmax_active(Client *c)
 		&& c->geom.height == c->fill_geom.height;
 }
 
-/*
- * Largest rectangle that contains the window's rectangle w, lies inside the
- * bounds (bl,bt)-(br,bb) and keeps a gap g from every other visible window.
- * Exact: a maximal rectangle's left edge is a bound, w's own left edge or
- * an obstacle's right edge + g (likewise right), so try every left/right
- * pair and take the tallest top/bottom each pair allows.
- * Obstacles already overlapping w cannot be avoided and are ignored; one
- * closer than g only pins the edge facing it.
- */
 static struct wlr_box
 fillmax_compute(Client *c, struct wlr_box w, int bl, int bt, int br, int bb, int g,
 		const struct wlr_box *extra)
@@ -5015,13 +4909,13 @@ fillmax_compute(Client *c, struct wlr_box w, int bl, int bt, int br, int bb, int
 				|| !client_surface(o) || !client_surface(o)->mapped)
 			continue;
 		if (b.x < wr && b.x + b.width > wl && b.y < wb && b.y + b.height > wt)
-			continue; /* already overlapping: unavoidable */
+			continue;
 		if (n < MAXOBS - 1)
 			obs[n++] = b;
 	}
 	if (extra && !(extra->x < wr && extra->x + extra->width > wl
 			&& extra->y < wb && extra->y + extra->height > wt))
-		obs[n++] = *extra; /* MAXOBS leaves room: n <= MAXOBS - 1 here */
+		obs[n++] = *extra;
 
 	bl = MIN(bl, wl); bt = MIN(bt, wt);
 	br = MAX(br, wr); bb = MAX(bb, wb);
@@ -5043,7 +4937,6 @@ fillmax_compute(Client *c, struct wlr_box w, int bl, int bt, int br, int bb, int
 				int ol = b->x, ot = b->y;
 				int or_ = b->x + b->width, ob = b->y + b->height;
 				if (ob <= wt || ot >= wb) {
-					/* above or below w: limits T/B if the span reaches it */
 					if (ol - g >= R || or_ + g <= L)
 						continue;
 					if (ob <= wt)
@@ -5051,11 +4944,9 @@ fillmax_compute(Client *c, struct wlr_box w, int bl, int bt, int br, int bb, int
 					else
 						B = MIN(B, MAX(wb, ot - g));
 				} else if (or_ <= wl) {
-					/* left of w: the span must stay clear of it */
 					if (L < MIN(wl, or_ + g))
 						ok = 0;
 				} else {
-					/* right of w */
 					if (R > MAX(wr, ol - g))
 						ok = 0;
 				}
@@ -5096,14 +4987,9 @@ fillmax_toggle(Client *c)
 		return;
 	}
 
-	/* The visible part of the canvas: the usable area (bar excluded)
-	 * mapped back through the current zoom and pan. */
 	s = fabs(m->zoom_scale) > 1e-9 ? m->zoom_scale : 1.0;
 	px = m->zoom_pan_x;
 	py = m->zoom_pan_y;
-	/* A bar that floats above the windows reserves nothing, but filling
-	 * underneath it would hide the window's top (tabs, title bar), so
-	 * treat it as one more neighbour. */
 	if (m->bar_vis && m->bar_float && m->bar_above && m->bar_area.width > 0) {
 		bar.x = (int)floor((m->bar_area.x - px) / s);
 		bar.y = (int)floor((m->bar_area.y - py) / s);
@@ -6062,9 +5948,6 @@ canvas_shift(Monitor *m, int dx, int dy, int animate)
 	canvas_glide(m, dx, dy, animate ? canvasduration : 0.0, canvasbezier);
 }
 
-/* Shift the canvas of m's current tag by (dx, dy). With dur > 0 the move is
- * animated over dur seconds along the cubic-bezier bez; a glide started while
- * another one runs continues from the current on-screen position. */
 void
 canvas_glide(Monitor *m, int dx, int dy, double dur, const char *bez)
 {
@@ -6423,21 +6306,6 @@ popup_zoom_commit(struct wl_listener *listener, void *data)
 		(int)llround(py * s));
 }
 
-/*
- * Zoom-aware client rendering (zoomclientscale, off by default).
- *
- * Zooming scales each window's buffer in the scene graph.  With
- * zoomclientscale, once a zoom level has settled we instead ask clients
- * to render at output_scale * zoom through wp_fractional_scale_v1 (GTK4,
- * Qt6, Chromium, foot...).  Their logical size on the canvas does not
- * change; they just hand us a buffer that is already the size it is
- * shown at, which the scene then draws 1:1.  Clients without
- * fractional-scale support keep rendering at 1x and keep being scaled.
- * It is off by default because clients that lay out on a pixel grid
- * change their layout with the scale: terminals reflow to a different
- * number of columns and rows each time the zoom settles.
- * Popups are drawn at their logical size, so they keep the output scale.
- */
 typedef struct {
 	struct wlr_addon addon;
 	struct wl_listener outputs_update;
@@ -6452,7 +6320,6 @@ zoom_client_factor(Monitor *m)
 	if (!zoomclientscale)
 		return 1.0;
 	z = MIN(1.0, MAX((double)zoomclientscalemin, z));
-	/* wp_fractional_scale_v1 works in 1/120 steps */
 	z = round(z * 120.0) / 120.0;
 	return fabs(z - 1.0) < 1e-6 ? 1.0 : z;
 }
@@ -6482,7 +6349,6 @@ zoom_notify_client(Client *c)
 	if (!c->mon || client_is_x11(c))
 		return;
 	scale = (float)client_render_scale(c);
-	/* the toplevel and its subsurfaces, not its popups */
 	wlr_surface_for_each_surface(client_surface(c), zoom_notify_surface, &scale);
 }
 
@@ -6512,11 +6378,6 @@ zoom_settle_cb(void *data)
 static void
 zoom_schedule_settle(Monitor *m)
 {
-	/* Re-armed whenever the zoom moves (each step, each animation frame):
-	 * fires once it has been still for zoomsettlems, so clients re-render
-	 * once per zoom gesture rather than once per frame.  zoom_apply() also
-	 * runs for things that leave the zoom alone, which must not keep
-	 * pushing the timer back. */
 	double z = zoom_client_factor(m);
 
 	if (!m->zoom_settle || (z == m->zoom_client_scale && !m->zoom_settle_pending)
@@ -6526,10 +6387,6 @@ zoom_schedule_settle(Monitor *m)
 	wl_event_source_timer_update(m->zoom_settle, zoomsettlems);
 }
 
-/* Stand-in for wlr_scene_surface's outputs_update handler, which tells
- * the surface the scale of the output it is on whenever its buffer enters
- * or leaves an output (e.g. a window scrolling into view).  Same thing,
- * times the zoom factor. */
 static void
 zoom_buf_outputs_update(struct wl_listener *listener, void *data)
 {
@@ -6577,22 +6434,15 @@ zoom_buf_hook(struct wlr_scene_buffer *buf)
 	hook = ecalloc(1, sizeof(*hook));
 	hook->buf = buf;
 	wlr_addon_init(&hook->addon, &buf->node.addons, buf, &zoom_buf_hook_impl);
-	/* Take over from wlr_scene's own handler instead of running after it:
-	 * otherwise the client is told 1x, then the zoomed scale, and may
-	 * render twice each time a window comes into view.  Re-initialising
-	 * the link keeps wlr_scene's wl_list_remove() on teardown safe. */
 	if (ss) {
 		wl_list_remove(&ss->WLR_PRIVATE.outputs_update.link);
 		wl_list_init(&ss->WLR_PRIVATE.outputs_update.link);
 	}
 	hook->outputs_update.notify = zoom_buf_outputs_update;
 	wl_signal_add(&buf->events.outputs_update, &hook->outputs_update);
-	/* wlr_scene may already have sent the plain output scale */
 	zoom_buf_outputs_update(&hook->outputs_update, NULL);
 }
 
-/* If surf's buffer was rendered for the zoom-aware scale, return in
- * (*w, *h) the scene size that shows it 1:1. */
 static int
 zoom_native_size(Client *c, struct wlr_surface *surf, int *w, int *h)
 {
@@ -6619,21 +6469,8 @@ zoom_native_size(Client *c, struct wlr_surface *surf, int *w, int *h)
 	return 1;
 }
 
-/*
- * Downscaled copies of client buffers.
- *
- * A bilinear sample only reads the 2x2 texels around it, so a buffer drawn
- * at less than half its size skips texels: thin strokes such as text come
- * and go, which looks jagged and shimmers while zooming.  Halving with a
- * bilinear sample in the middle of each 2x2 block is an exact box filter,
- * so while a surface is shown below half its buffer size it is halved as
- * often as needed to get back above one half, and the scene shows that
- * copy instead.  The copy is redone when the client commits a new buffer
- * and dropped as soon as the surface is shown at half its size or more.
- */
 #define ZOOMLOD_MAX 3
 
-/* exported by wlroots, but only declared in one of its private headers */
 const struct wlr_drm_format_set *wlr_renderer_get_render_formats(struct wlr_renderer *renderer);
 
 typedef struct {
@@ -6641,10 +6478,10 @@ typedef struct {
 	struct wlr_scene_buffer *buf;
 	struct wlr_surface *surface;
 	struct wl_listener commit;
-	int level; /* number of halvings, >= 1 */
+	int level;
 	struct wlr_swapchain *chain[ZOOMLOD_MAX];
-	struct wlr_buffer *shown; /* the copy last given to buf */
-	struct wlr_fbox src_box; /* the client's source box, set by wlr_scene */
+	struct wlr_buffer *shown;
+	struct wlr_fbox src_box;
 } ZoomLod;
 
 static void zoomlod_destroy(struct wlr_addon *addon);
@@ -6662,7 +6499,6 @@ zoomlod_get(struct wlr_scene_buffer *buf)
 	return a ? wl_container_of(a, lod, addon) : NULL;
 }
 
-/* Source box of the buffer the client attached, as wlr_scene set it. */
 static struct wlr_fbox
 zoom_client_src_box(struct wlr_scene_buffer *buf)
 {
@@ -6670,8 +6506,6 @@ zoom_client_src_box(struct wlr_scene_buffer *buf)
 	return lod && lod->shown && buf->buffer == lod->shown ? lod->src_box : buf->src_box;
 }
 
-/* Number of halvings needed for buf's content to be drawn at half its
- * pixel size or more. */
 static int
 zoomlod_level(struct wlr_scene_buffer *buf, struct wlr_surface *surf, double oscale)
 {
@@ -6687,8 +6521,6 @@ zoomlod_level(struct wlr_scene_buffer *buf, struct wlr_surface *surf, double osc
 		double t = sw; sw = sh; sh = t;
 	}
 	r = MIN(buf->dst_width * oscale / sw, buf->dst_height * oscale / sh);
-	/* a hair below one half, bilinear is still a 2x2 box filter, while a
-	 * halved copy would get stretched by a fraction of a pixel and blur */
 	while (r < 0.49 && level < ZOOMLOD_MAX) {
 		r *= 2.0;
 		level++;
@@ -6696,7 +6528,6 @@ zoomlod_level(struct wlr_scene_buffer *buf, struct wlr_surface *surf, double osc
 	return level;
 }
 
-/* Halve the client's current buffer lod->level times and show the result. */
 static int
 zoomlod_render(ZoomLod *lod)
 {
@@ -6770,7 +6601,6 @@ fail:
 	return 0;
 }
 
-/* Give the scene buffer back the client's own buffer. */
 static void
 zoomlod_drop(ZoomLod *lod)
 {
@@ -6782,8 +6612,6 @@ zoomlod_drop(ZoomLod *lod)
 	zoomlod_destroy(&lod->addon);
 }
 
-/* Runs after wlr_scene's own commit handler, which has just put the
- * client's new buffer on the scene buffer. */
 static void
 zoomlod_commit(struct wl_listener *listener, void *data)
 {
@@ -6810,7 +6638,6 @@ zoomlod_update(struct wlr_scene_buffer *buf, struct wlr_surface *surf, int level
 	if (lod && lod->level == level)
 		return;
 	if (!lod) {
-		/* only start from the client's buffer, as wlr_scene set it */
 		if (!surf->buffer || buf->buffer != &surf->buffer->base)
 			return;
 		lod = ecalloc(1, sizeof(*lod));
@@ -6860,7 +6687,6 @@ zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 	wlr_scene_buffer_set_filter_mode(buf,
 			zoomnearest ? WLR_SCALE_FILTER_NEAREST : WLR_SCALE_FILTER_BILINEAR);
 
-	/* keep subsurfaces at the same place relative to their parent */
 	if ((sub = wlr_subsurface_try_from_wlr_surface(surf)) && buf->node.parent)
 		wlr_scene_node_set_position(&buf->node.parent->node,
 				(int)llround(sub->current.x * s), (int)llround(sub->current.y * s));
@@ -6878,7 +6704,6 @@ zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 	if (surf == client_surface(c)) {
 		if (!client_is_x11(c))
 			zoom_buf_hook(buf);
-		/* rendered for this zoom already: show it 1:1, no resampling */
 		if (zoom_native_size(c, surf, &w, &h)) {
 			wlr_scene_buffer_set_dest_size(buf, w, h);
 			zoomlod_update(buf, surf, 0);
@@ -6892,8 +6717,6 @@ zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 	w = MAX(1, (int)llround(w * s));
 	h = MAX(1, (int)llround(h * s));
 	if (surf == client_surface(c)) {
-		/* where that only differs by rounding, fill the zoomed frame
-		 * inside the borders exactly, leaving no gap next to them */
 		bw = (int)llround((double)c->bw * s);
 		fw = MAX(1, (int)llround((double)c->geom.width * s) - 2 * bw);
 		fh = MAX(1, (int)llround((double)c->geom.height * s) - 2 * bw);
@@ -6923,7 +6746,6 @@ zoom_update_scene_client(Client *c)
 	ob = c->obw;
 
 	if (c->isfullscreen) {
-		/* fullscreen windows ignore the canvas pan and zoom */
 		x = c->geom.x;
 		y = c->geom.y;
 		gw = MAX(1, w);
@@ -6937,9 +6759,6 @@ zoom_update_scene_client(Client *c)
 		bw_pos = (int)llround((double)c->bw * s);
 		ib_s   = (int)llround((double)ib * s);
 		ob_s   = (int)llround((double)ob * s);
-		/* A client rendering at the zoom-aware scale may be a pixel or two
-		 * off the nominal zoomed size; fit the borders to its buffer rather
-		 * than resample the buffer to the borders. */
 		if (fabs(s - 1.0) >= 1e-9 && zoom_native_size(c, client_surface(c), &nw, &nh)) {
 			gw = nw + 2 * bw_pos;
 			gh = nh + 2 * bw_pos;
@@ -6948,7 +6767,6 @@ zoom_update_scene_client(Client *c)
 		y = (int)llround(((double)c->geom.y + m->pan_off_y) * s + m->zoom_pan_y);
 	}
 
-	/* geometry animation: draw between where the window was and here */
 	e = geoanim_ease(c);
 	if (e < 1.0) {
 		x  = c->ga_from.x + (int)llround((x - c->ga_from.x) * e);
@@ -6982,8 +6800,6 @@ zoom_update_scene_client(Client *c)
 	if (e < 1.0)
 		wlr_scene_node_for_each_buffer(&c->scene_surface->node, geoanim_scale_buffers, c);
 	else
-		/* also at zoom 1 and fullscreen, to undo zoomed sizes right
-		 * away rather than on the client's next commit */
 		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
 
 	fx_client_update(c, gw, gh, ob_s, ib_s, c->isfullscreen ? 1.0 : s);
@@ -7043,8 +6859,6 @@ zoom_frame(Monitor *m)
 	end_pan_x = m->zoom_anchor_fx - m->zoom_anchor_lx * target_s;
 	end_pan_y = m->zoom_anchor_fy - m->zoom_anchor_ly * target_s;
 
-	/* wlr_output.refresh also covers custom modes, where current_mode is
-	 * NULL (headless/nested outputs); fall back to 60 Hz if unknown. */
 	m->zoom_anim_t += 1.0 / (zoomduration *
 		((m->wlr_output->refresh > 0 ? m->wlr_output->refresh : 60000) / 1000.0));
 	if (m->zoom_anim_t > 1.0)
@@ -7110,8 +6924,6 @@ zoom(const Arg *arg)
 	}
 }
 
-/* Set m's zoom to s at once (no animation), keeping the canvas point under
- * screen point (fx, fy) where it is: for continuous input (pinch, touchpad). */
 static void
 zoom_set_at(Monitor *m, double s, double fx, double fy)
 {
@@ -7136,8 +6948,6 @@ zoom_set_at(Monitor *m, double s, double fx, double fy)
 #define ZOOMFIT_MARGIN 0.92
 #endif
 
-/* Animate (or jump) m's zoom to scale s, keeping world point (lx, ly) at the
- * centre of the monitor. */
 static void
 zoom_to(Monitor *m, double s, double lx, double ly)
 {
@@ -7166,10 +6976,6 @@ zoom_to(Monitor *m, double s, double lx, double ly)
 	}
 }
 
-/* Zoom out so every window of the current tag fits on the monitor. Pressed
- * again while that overview is still showing (same tag, zoom untouched), it
- * returns to the zoom from before; the canvas position is restored too unless
- * the canvas was moved in between (e.g. a focus glide picked a window). */
 void
 zoomfit(const Arg *arg)
 {
@@ -7231,8 +7037,6 @@ zoomfit(const Arg *arg)
 	if (new_s > ZOOMMAX)
 		new_s = ZOOMMAX;
 
-	/* The view the overview returns to: the end state of any zoom
-	 * animation still running, otherwise the current one. */
 	old_s = m->zoom_scale;
 	if (fabs(old_s) < 1e-9)
 		old_s = 1.0;
@@ -7386,7 +7190,6 @@ spawnregion_finish(void)
 coords_done:
 
 	if (w < 10 || h < 10) {
-		/* a click: open the window at its own size, centred on it */
 		if (waiting_geo_client) {
 			struct wlr_box geo = waiting_geo_client->geom;
 			geo.x = x - geo.width / 2;
@@ -7408,8 +7211,6 @@ coords_done:
 	}
 }
 
-/* Show the window that waited for a spawn region, at geo if given, with the
- * open animation (mapnotify could not play it while the window was hidden). */
 static void
 spawnregion_reveal(const struct wlr_box *geo)
 {

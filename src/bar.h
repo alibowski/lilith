@@ -51,8 +51,6 @@ static char bar_status[512];
 static int bar_status_stdin;
 static struct wl_event_source *bar_stdin_src, *bar_clock_src, *bar_sys_src, *bar_kick_src;
 static Monitor *bar_hover;
-/* The font and the status/clock polling are only set up once a bar is
- * shown, and the polling pauses while every bar is hidden. */
 static int bar_font_failed, bar_polling;
 
 static char bar_modtxt[BarModCount][BAR_TXT];
@@ -70,7 +68,6 @@ static size_t bar_vol_len;
 static struct { uint32_t rgba; pixman_image_t *img; } bar_solids[BAR_NSOLID];
 static int bar_solid_next;
 
-/* Corner radius of the bar background and of tag highlight pills (0 = square). */
 #ifndef BARRADIUS
 #define BARRADIUS 0
 #endif
@@ -1697,7 +1694,7 @@ bar_sys_tick(void *data)
 	int iv = barsysinterval > 0 ? barsysinterval : 2000;
 
 	if (!bar_shown()) {
-		bar_polling = 0; /* re-armed by bar_wake() */
+		bar_polling = 0;
 		return 0;
 	}
 	if (bar_sys_update())
@@ -1858,7 +1855,7 @@ bar_clock_tick(void *data)
 	if (bar_status_stdin || !bar_clock_src || !bar_polling)
 		return 0;
 	if (!bar_shown()) {
-		bar_polling = 0; /* re-armed by bar_wake() */
+		bar_polling = 0;
 		return 0;
 	}
 	localtime_r(&t, &tm);
@@ -1901,8 +1898,6 @@ bar_font_load(void)
 	return 1;
 }
 
-/* A bar is about to be shown: load the font on first use and resume the
- * clock and status polling. */
 static void
 bar_wake(void)
 {

@@ -21,39 +21,36 @@
 #pragma GCC diagnostic pop
 
 #define WP_MAXSIDE 8192
-#define WP_BLUR_DIV 8      /* the blurred backdrop is kept at 1/8 of the monitor size */
-#define WP_FOCUS_GRID 48   /* columns of the grid the focal point is estimated on */
-#define WP_WIPE_BANDS 48   /* wipe: horizontal bands approximating the 45 degree edge */
-#define WP_WIPE_STRIPS 16  /* wipe: opacity steps across the soft edge, each one band wide */
+#define WP_BLUR_DIV 8
+#define WP_FOCUS_GRID 48
+#define WP_WIPE_BANDS 48
+#define WP_WIPE_STRIPS 16
 
-/* Optional settings, defaults keep the old behaviour. */
 #ifndef wallpaper_overscan
-#define wallpaper_overscan 0.0  /* mode 1: >0 = image covers the monitor times this factor at zoom 1 (0 = native pixel size) */
+#define wallpaper_overscan 0.0
 #endif
 #ifndef wallpaper_fade
-#define wallpaper_fade 0.6  /* crossfade length in seconds when the wallpaper changes at runtime */
+#define wallpaper_fade 0.6
 #endif
 #ifndef wallpaper_fadebezier
 #define wallpaper_fadebezier ".4,0,.2,1"
 #endif
 #ifndef wallpaper_transition
-#define wallpaper_transition 0  /* runtime wallpaper change: 0 = crossfade, 1 = soft diagonal wipe */
+#define wallpaper_transition 0
 #endif
 #ifndef wallpaper_wipebezier
-#define wallpaper_wipebezier "0,0,.2,1"  /* ease-out */
+#define wallpaper_wipebezier "0,0,.2,1"
 #endif
 #ifndef wallpaper_maxupscale
-#define wallpaper_maxupscale 1.1  /* mode 1: an image is never enlarged past this just to make room for parallax; small images get less parallax instead */
+#define wallpaper_maxupscale 1.1
 #endif
 #ifndef wallpaper_maxcrop
-#define wallpaper_maxcrop 1.0  /* mode 1: largest share of the image width or height cover-fit may cut off; beyond it, or when cover-fit would enlarge the image more than 1.25 * wallpaper_maxupscale, the whole image is shown over a blurred copy (1.0 = always cover) */
+#define wallpaper_maxcrop 1.0
 #endif
 #ifndef wallpaper_backdrop_dim
-#define wallpaper_backdrop_dim 0.55  /* brightness of the blurred backdrop behind a contained image */
+#define wallpaper_backdrop_dim 0.55
 #endif
 #ifndef wallpaper_focus
-/* { "name", x, y }: an image whose file name contains name is cropped around
- * the point x, y (fractions of its width and height) instead of the estimated one. */
 #define wallpaper_focus { { NULL, 0.0f, 0.0f } }
 #endif
 
@@ -69,58 +66,48 @@ typedef struct {
 	uint32_t *px;
 } WpBuffer;
 
-/* How a decoded image is laid out; outlives its pixels, which are freed once
- * the renderer has uploaded them. */
 typedef struct {
-	int w, h;          /* decoded size of the sharp image */
-	int nw, nh;        /* native size of the file */
-	int tw, th;        /* monitor size it was prepared for, 0 = native size */
-	double over;       /* mode 1: size at zoom 1 relative to cover-fit, 0 = native pixels */
-	double fx, fy;     /* focal point, fractions of the image size */
-	int contain;       /* shown whole, over the blurred backdrop */
-	int bw, bh;        /* size of the blurred backdrop, 0 = none */
+	int w, h;
+	int nw, nh;
+	int tw, th;
+	double over;
+	double fx, fy;
+	int contain;
+	int bw, bh;
 } WpInfo;
 
-/* Exported by wlroots 0.19 (wlr_* symbols) but declared in a private header:
- * uploads a buffer into a texture that every scene node using the returned
- * client buffer shares, without keeping the source pixels. */
 struct wlr_client_buffer *wlr_client_buffer_create(struct wlr_buffer *buffer,
 		struct wlr_renderer *renderer);
 
 static struct wlr_scene_tree *wallpaper_layer;
-static WpInfo wp_cur, wp_prev;   /* the shown image and the one fading out */
-/* GPU textures (wlr_client_buffer, shared by all nodes) of the sharp image and
- * of its backdrop; we own one lock on each. The pixels in RAM are freed as
- * soon as they are uploaded. */
+static WpInfo wp_cur, wp_prev;
 static struct wlr_buffer *wp_tex, *wp_tex_blur, *wp_old_tex, *wp_old_tex_blur;
-static int wp_shown;             /* wp_cur is valid */
+static int wp_shown;
 
-/* Asynchronous loading: images are decoded and downscaled on a worker thread,
- * one at a time; the main loop is woken through a pipe when one is ready. */
 typedef struct {
 	char path[4096];
 	struct timespec mtime;
 	off_t size;
-	int tw, th;              /* monitor pixel size to prepare for, 0 = native */
-	uint32_t *px, *blur;     /* results: ARGB8888 premultiplied, or NULL */
+	int tw, th;
+	uint32_t *px, *blur;
 	WpInfo info;
 } WpJob;
 
-static WpJob wp_want;            /* the image that should be shown */
-static WpJob *wp_job;            /* job owned by the worker, NULL when idle */
-static int wp_have;              /* wp_want is set */
-static int wp_pending;           /* wp_want must be (re)loaded */
+static WpJob wp_want;
+static WpJob *wp_job;
+static int wp_have;
+static int wp_pending;
 static int wp_pipe[2] = {-1, -1};
 static struct wl_event_source *wp_idle, *wp_fade_timer;
 static uint64_t wp_fade_start;
 static int wp_fading, wp_wiping;
-static double wp_progress;       /* eased transition progress, 0..1 */
+static double wp_progress;
 
 static void
 wp_buf_destroy(struct wlr_buffer *b)
 {
 	WpBuffer *w = wl_container_of(b, w, base);
-	wlr_buffer_finish(b); /* tells the client buffer its source is gone */
+	wlr_buffer_finish(b);
 	free(w->px);
 	free(w);
 }
@@ -166,10 +153,6 @@ wp_flushrow(uint32_t *dst, const float *acc, const float *wx, float wy, int dw)
 	}
 }
 
-/* Area-average resample of src (n channels, straight alpha) down to dw x dh
- * premultiplied ARGB8888 in a single pass: every source pixel contributes to
- * the destination pixels it overlaps, weighted by the overlap. Streams the
- * source row by row, so the only extra memory is three float rows. */
 static uint32_t *
 wp_resample(const unsigned char *src, int sw, int sh, int n, int dw, int dh)
 {
@@ -230,7 +213,6 @@ wp_resample(const unsigned char *src, int sw, int sh, int n, int dw, int dh)
 		wy0 += (float)w0;
 		wy1 += (float)w1;
 		if (b >= y + 1.0 - 1e-9 || j == sh - 1) {
-			/* row y is complete */
 			wp_flushrow(dst + (size_t)y * dw, acc0, wx, wy0, dw);
 			y++;
 			t = acc0;
@@ -241,7 +223,7 @@ wp_resample(const unsigned char *src, int sw, int sh, int n, int dw, int dh)
 			wy1 = 0.0f;
 		}
 	}
-	for (; y < dh; y++) /* rounding leftovers: repeat the last row */
+	for (; y < dh; y++)
 		memcpy(dst + (size_t)y * dw, dst + (size_t)MAX(0, y - 1) * dw, (size_t)dw * 4);
 out:
 	free(hrow);
@@ -251,8 +233,6 @@ out:
 	return dst;
 }
 
-/* One horizontal box blur pass of radius r with clamped edges, writing the
- * result transposed so that two calls blur both directions. */
 static void
 wp_boxpass(const uint32_t *src, uint32_t *dst, int w, int h, int r)
 {
@@ -277,7 +257,6 @@ wp_boxpass(const uint32_t *src, uint32_t *dst, int w, int h, int r)
 	}
 }
 
-/* Heavy blur (three box passes ~ gaussian) and dimming, in place. */
 static void
 wp_blur(uint32_t *px, int w, int h)
 {
@@ -302,9 +281,6 @@ wp_blur(uint32_t *px, int w, int h)
 	}
 }
 
-/* Cheap saliency: the centroid of the squared edge energy of a coarse
- * luminance grid, pulled towards the centre. Paintings usually keep their
- * subject where the detail is; skies and plain grounds have little of it. */
 static void
 wp_focus(const uint32_t *px, int w, int h, double *fx, double *fy)
 {
@@ -325,7 +301,6 @@ wp_focus(const uint32_t *px, int w, int h, double *fx, double *fy)
 			row[x * gw / w] += 0.30f * ((p[x] >> 16) & 0xff)
 				+ 0.59f * ((p[x] >> 8) & 0xff) + 0.11f * (p[x] & 0xff);
 	}
-	/* skip the outer ring: frames, signatures and canvas edges */
 	for (y = 2; y < gh - 2; y++) {
 		for (x = 2; x < gw - 2; x++) {
 			const float *l = lum + (size_t)y * gw + x;
@@ -356,9 +331,6 @@ wp_focus_rule(const char *path)
 	return NULL;
 }
 
-/* Worker: decode j->path and prepare it for a j->tw x j->th monitor: decide
- * between cover and contain, pick the parallax room the image can afford and
- * resample it once, straight to the size it is shown at zoom 1. */
 static void
 wp_prepare(WpJob *j)
 {
@@ -381,8 +353,6 @@ wp_prepare(WpJob *j)
 	if (j->tw > 0 && j->th > 0) {
 		cover = MAX((double)j->tw / w, (double)j->th / h);
 		contain = MIN((double)j->tw / w, (double)j->th / h);
-		/* contain when cover-fit would cut off too much, or would have to
-		 * enlarge a small image far past wallpaper_maxupscale */
 		if (wallpaper_mode == 1)
 			in->contain = 1.0 - contain / cover > wallpaper_maxcrop + 1e-9
 				|| (wallpaper_maxcrop < 1.0 && cover > 1.25 * wallpaper_maxupscale);
@@ -405,7 +375,6 @@ wp_prepare(WpJob *j)
 	j->px = wp_resample(src, w, h, n, in->w, in->h);
 
 	if (j->px && in->contain) {
-		/* backdrop: covers the monitor at 1/WP_BLUR_DIV size, with room for parallax */
 		kb = MAX((double)j->tw / w, (double)j->th / h) / WP_BLUR_DIV
 			* MAX(1.0, wallpaper_mode == 1 ? wallpaper_overscan : 1.0);
 		in->bw = MAX(1, (int)lround(w * MIN(1.0, kb)));
@@ -449,7 +418,6 @@ wp_worker(void *data)
 	return NULL;
 }
 
-/* Pixel size of the largest monitor, which images are prepared for. */
 static void
 wp_target(int *tw, int *th)
 {
@@ -458,7 +426,7 @@ wp_target(int *tw, int *th)
 
 	*tw = *th = 0;
 	if (wallpaper_mode == 1 && wallpaper_overscan <= 0.0)
-		return; /* native pixel size: keep full resolution */
+		return;
 	wl_list_for_each(m, &mons, link) {
 		mw = MAX(mw, m->m.width * (double)m->wlr_output->scale);
 		mh = MAX(mh, m->m.height * (double)m->wlr_output->scale);
@@ -504,7 +472,6 @@ wp_start(void *data)
 	pthread_attr_destroy(&attr);
 }
 
-/* (Re)load wp_want as soon as the loader is free. */
 static void
 wp_request(void)
 {
@@ -513,8 +480,6 @@ wp_request(void)
 		wp_idle = wl_event_loop_add_idle(event_loop, wp_start, NULL);
 }
 
-/* Show the image at path (a leading ~/ is expanded). Decoding happens in the
- * background; the new image crossfades in. Unchanged files are ignored. */
 static void
 wallpaper_set(const char *path)
 {
@@ -578,7 +543,6 @@ wp_loaded(int fd, uint32_t mask, void *data)
 		wp_report(j);
 		wp_install(j);
 	} else {
-		/* failed, or superseded while decoding */
 		free(j->px);
 		free(j->blur);
 		if (!wp_same(j, &wp_want))
@@ -620,7 +584,6 @@ wp_wipe_destroy(Monitor *m)
 	m->wp_npieces = 0;
 }
 
-/* End the transition: drop the old image's nodes and its GPU textures. */
 static void
 wp_fade_finish(void)
 {
@@ -662,8 +625,6 @@ wp_node(struct wlr_scene_tree *parent, struct wlr_buffer *img)
 	return b;
 }
 
-/* Upload px to the GPU once, as a texture every monitor's nodes share, and
- * free the RAM copy right away. Returns a buffer we hold one lock on. */
 static struct wlr_buffer *
 wp_upload(uint32_t *px, int w, int h)
 {
@@ -674,21 +635,14 @@ wp_upload(uint32_t *px, int w, int h)
 		return NULL;
 	src = wp_buffer(px, w, h);
 	if (drw && (cb = wlr_client_buffer_create(src, drw))) {
-		wlr_buffer_drop(src); /* frees px */
-		return &cb->base;     /* created locked and dropped */
+		wlr_buffer_drop(src);
+		return &cb->base;
 	}
-	/* no texture now: the scene uploads it per node and keeps the pixels */
 	wlr_buffer_lock(src);
 	wlr_buffer_drop(src);
 	return src;
 }
 
-/* Wipe: the old image stays on top, cut into WP_WIPE_BANDS rows; in each row
- * it starts after the diagonal front, with WP_WIPE_STRIPS pieces of rising
- * opacity forming the soft edge. Pieces are as wide as a row is high and
- * each row is shifted by one piece, so the opacity steps line up along the
- * diagonal instead of forming a checkerboard. All pieces share the old
- * textures. */
 static void
 wp_wipe_create(Monitor *m)
 {
@@ -745,7 +699,7 @@ wp_wipe_layout(Monitor *m)
 
 	if (!m->wp_wipe)
 		return;
-	e = WP_WIPE_STRIPS * w; /* soft edge width */
+	e = WP_WIPE_STRIPS * w;
 	p = -e + wp_progress * (mw + WP_WIPE_BANDS * w + e);
 	for (l = 0; l < 2; l++) {
 		if (!(l ? m->wp_old : m->wp_old_blur))
@@ -764,8 +718,6 @@ wp_wipe_layout(Monitor *m)
 	}
 }
 
-/* Show the newly decoded image on every monitor, with a transition from the
- * previous one. */
 static void
 wp_install(WpJob *j)
 {
@@ -787,10 +739,10 @@ wp_install(WpJob *j)
 	wl_list_for_each(m, &mons, link) {
 		m->wp_old = m->wp_img;
 		m->wp_old_blur = m->wp_blur;
-		m->wp_blur = wp_node(wallpaper_layer, wp_tex_blur); /* below the sharp image */
+		m->wp_blur = wp_node(wallpaper_layer, wp_tex_blur);
 		m->wp_img = wp_node(wallpaper_layer, wp_tex);
 		if (wp_wiping && (m->wp_old || m->wp_old_blur))
-			wp_wipe_create(m); /* above the new image */
+			wp_wipe_create(m);
 		else if (anim)
 			wp_set_opacity(m, 0.0f);
 		m->wp_valid = 0;
@@ -807,7 +759,6 @@ wp_install(WpJob *j)
 				(int)(wallpaper_fade * 1000.0) + 100);
 }
 
-/* Per-frame transition step, called from rendermon. */
 static void
 wallpaper_fade_step(Monitor *m)
 {
@@ -837,10 +788,6 @@ wallpaper_init(void)
 {
 	int i;
 
-	/* Decoding goes through buffers of tens of MB. With glibc's dynamic mmap
-	 * threshold these end up in a (thread) arena after the first big free
-	 * and stay resident; a fixed threshold keeps them as separate mappings
-	 * that are returned to the system as soon as they are freed. */
 	mallopt(M_MMAP_THRESHOLD, 4 << 20);
 	if (pipe(wp_pipe) == 0) {
 		for (i = 0; i < 2; i++) {
@@ -856,7 +803,6 @@ wallpaper_init(void)
 		wallpaper_set(wallpaper_path);
 }
 
-/* The renderer was recreated and took the textures with it: decode again. */
 static void
 wallpaper_gpureset(void)
 {
@@ -907,37 +853,30 @@ wallpaper_cleanup(void)
 	wp_unref(&wp_old_tex_blur);
 }
 
-/* Soft limit: ~v near 0, approaches +-h smoothly instead of stopping dead. */
 static double
 wp_soft(double v, double h)
 {
 	return h > 0.0 ? h * tanh(v / h) : 0.0;
 }
 
-/* Origin along one axis of an image of size wd on a monitor of size pw, with
- * the focal point f (fraction of the image) as close to the middle as the
- * edges allow, moved by the parallax offset t. */
 static double
 wp_axis(double pw, double wd, double f, double t)
 {
 	double c, lo;
 
-	if (wd <= pw) { /* smaller than the monitor: centred, drifts a little */
+	if (wd <= pw) {
 		c = (pw - wd) / 2.0;
 		return c + (wallpaper_edge ? wp_soft(t, c * 0.3) : t);
 	}
 	lo = pw - wd;
 	c = MIN(0.0, MAX(lo, pw / 2.0 - f * wd));
-	if (wallpaper_edge == 2) /* ease into whichever edge is ahead */
+	if (wallpaper_edge == 2)
 		return c + wp_soft(t, t > 0.0 ? -c : c - lo);
 	if (wallpaper_edge)
 		return MIN(0.0, MAX(lo, c + t));
 	return c + t;
 }
 
-/* Show node (an iw x ih image scaled kx, ky with its origin at x0, y0 in
- * monitor pixels) on m, cropped to the monitor. The resulting monitor-local
- * destination and source boxes are stored in gb and gs when given. */
 static void
 wp_place(Monitor *m, struct wlr_scene_buffer *node, double iw, double ih,
 		double kx, double ky, double x0, double y0,
@@ -974,10 +913,6 @@ wp_place(Monitor *m, struct wlr_scene_buffer *node, double iw, double ih,
 	}
 }
 
-/* Lay out one image (sharp node plus optional backdrop) for zoom factor zs
- * (zoom ** wallpaper_zoom_strength) and parallax offset tx, ty (monitor px).
- * old: this is the image being replaced; during a wipe its nodes stay hidden
- * and only their geometry is kept for the wipe pieces. */
 static void
 wp_show(Monitor *m, struct wlr_scene_buffer *img, struct wlr_scene_buffer *blur,
 		const WpInfo *in, double zs, double tx, double ty, int old)
@@ -1013,16 +948,15 @@ wp_show(Monitor *m, struct wlr_scene_buffer *img, struct wlr_scene_buffer *blur,
 	else if (in->over > 0.0)
 		k = cover * in->over * zs;
 	else
-		k = zs; /* native pixel size */
+		k = zs;
 	if (wallpaper_mode == 1 && wallpaper_edge && !in->contain)
 		k = MAX(k, cover);
 
 	if (wallpaper_mode == 0 && wallpaper_fit != 0 && wallpaper_fit != 1) {
-		kx = pw / iw; /* stretch */
+		kx = pw / iw;
 		ky = ph / ih;
 		x0 = y0 = 0.0;
 	} else {
-		/* shown at (nearly) decoded size: draw pixel for pixel, no resampling */
 		if (fabs(k - 1.0) < 0.005)
 			k = 1.0;
 		kx = ky = k;
@@ -1076,7 +1010,6 @@ wallpaper_update(Monitor *m)
 			&& !memcmp(mb, &m->wp_box, sizeof(*mb)))
 		return;
 	if (wp_have && (memcmp(mb, &m->wp_box, sizeof(*mb)) || fabs(sc - m->wp_scale) > 1e-9)) {
-		/* monitor size changed: prepare the image for the new size */
 		wp_target(&tw, &th);
 		if (tw != wp_want.tw || th != wp_want.th)
 			wp_request();

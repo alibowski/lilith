@@ -1,31 +1,16 @@
-/*
- * Compositor effects through scenefx: rounded window corners, window shadows
- * and frosted-glass backdrop blur behind translucent windows and selected
- * layer-shell surfaces (panels, bars).
- *
- * Blur uses scenefx's "optimized" mode by default: the wallpaper is blurred
- * once per monitor into a cached texture, and every translucent surface
- * samples that texture instead of re-blurring what lies behind it. The cache
- * is only redrawn when the wallpaper moves (zoom, canvas pan, crossfade,
- * live colours), and the blur node is switched off while nothing on the
- * monitor wants blur.
- *
- * All settings are optional; the defaults keep the old (flat) look.
- */
-
 #include <wlr/interfaces/wlr_buffer.h>
 
 #ifndef windowradius
-#define windowradius 0  /* corner radius of windows in px (0 = square) */
+#define windowradius 0
 #endif
 #ifndef windowshadow
-#define windowshadow 0  /* 1 = drop shadow under floating windows */
+#define windowshadow 0
 #endif
 #ifndef windowshadow_blur
-#define windowshadow_blur 20  /* shadow softness (gaussian sigma) in px */
+#define windowshadow_blur 20
 #endif
 #ifndef windowshadow_color
-#define windowshadow_color 0x00000060  /* 0xRRGGBBAA */
+#define windowshadow_color 0x00000060
 #endif
 #ifndef windowshadow_offset_x
 #define windowshadow_offset_x 0
@@ -43,38 +28,34 @@
 #define windowrim_back 0.5
 #endif
 #ifndef blur_enable
-#define blur_enable 0  /* 1 = frosted glass behind translucent windows and blur_layer_namespaces */
+#define blur_enable 0
 #endif
 #ifndef blur_windows
-#define blur_windows 1  /* blur behind translucent windows (needs blur_enable) */
+#define blur_windows 1
 #endif
 #ifndef blur_passes
-#define blur_passes 3  /* dual-kawase passes; strength grows ~2^passes */
+#define blur_passes 3
 #endif
 #ifndef blur_radius
-#define blur_radius 5  /* sample offset per pass */
+#define blur_radius 5
 #endif
-/* Post-blur grading: out = contrast * (in - 0.5) + 0.5 + (brightness - 1),
- * then saturation, then +-noise/2 of dither. Neutral by default: a
- * brightness below 1 shifts every channel down, which clips the darks of a
- * dark wallpaper to black (hard-edged blotches) instead of dimming it. */
 #ifndef blur_noise
-#define blur_noise 0.02  /* dither amplitude; hides 8-bit banding in smooth gradients */
+#define blur_noise 0.02
 #endif
 #ifndef blur_brightness
 #define blur_brightness 1.0
 #endif
 #ifndef blur_contrast
-#define blur_contrast 1.0  /* < 1 pulls towards mid-grey: lifts darks, softens lights */
+#define blur_contrast 1.0
 #endif
 #ifndef blur_saturation
 #define blur_saturation 1.0
 #endif
 #ifndef blur_optimized
-#define blur_optimized 1  /* 1 = blur only the wallpaper, once (cheap); 0 = blur whatever is behind (windows too) every frame */
+#define blur_optimized 1
 #endif
 #ifndef blur_layer_namespaces
-#define blur_layer_namespaces { NULL }  /* layer-shell namespaces to blur; "prefix*" matches a prefix */
+#define blur_layer_namespaces { NULL }
 #endif
 
 static const char *const fx_blur_namespaces[] = blur_layer_namespaces;
@@ -207,8 +188,6 @@ fx_namespace_blurred(const char *ns)
 	return 0;
 }
 
-/* --- optimized (cached) wallpaper blur, one node per monitor --- */
-
 static void
 fx_mon_create(Monitor *m)
 {
@@ -228,7 +207,6 @@ fx_mon_destroy(Monitor *m)
 	m->blur_node = NULL;
 }
 
-/* The wallpaper under m changed or moved: the cached blur is out of date. */
 static void
 fx_wallpaper_changed(Monitor *m)
 {
@@ -239,7 +217,6 @@ fx_wallpaper_changed(Monitor *m)
 	if (b->node.x != m->m.x || b->node.y != m->m.y)
 		wlr_scene_node_set_position(&b->node, m->m.x, m->m.y);
 	if (b->width != m->m.width || b->height != m->m.height) {
-		/* set_size marks it dirty itself (when enabled) */
 		wlr_scene_optimized_blur_set_size(b, m->m.width, m->m.height);
 	} else if (b->node.enabled) {
 		wlr_scene_optimized_blur_mark_dirty(b);
@@ -268,8 +245,6 @@ fx_probe_buffer(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 		p->found = 1;
 }
 
-/* Per frame, before rendering m: keep the blur cache only while something
- * translucent that wants it is visible on m. */
 static void
 fx_frame(Monitor *m)
 {
@@ -293,9 +268,6 @@ fx_frame(Monitor *m)
 	}
 }
 
-/* --- per-surface settings --- */
-
-/* Whether any part of buf may show what is behind it. */
 static int
 fx_buffer_translucent(struct wlr_scene_buffer *buf)
 {
@@ -331,12 +303,9 @@ static void
 fx_layer_buffer(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 {
 	LayerSurface *l = data;
-	/* panels draw their own shapes on a transparent canvas: only frost
-	 * the pixels they actually paint */
 	fx_buffer_set_blur(buf, l->fxblur, 1);
 }
 
-/* On every commit of a layer surface: its opaque region may have changed. */
 static void
 fx_layer_commit(LayerSurface *l)
 {
@@ -356,8 +325,6 @@ fx_client_buffer(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 	FxClientData *d = data;
 	struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(buf);
 
-	/* only the window's main surface: subsurfaces and popups keep
-	 * their own shape */
 	if (!ss || ss->surface != client_surface(d->c))
 		return;
 	wlr_scene_buffer_set_corner_radius(buf, d->radius,
@@ -379,11 +346,6 @@ fx_rect_round(struct wlr_scene_rect *r, int radius, int cx, int cy, int cw,
 	wlr_scene_rect_set_clipped_region(r, clip);
 }
 
-/*
- * Lay out the window decorations of c for its on-screen box (gw x gh, layout
- * px, borders included) at zoom s. ob/ib are the scaled outer and inner border
- * widths. Called after zoom_update_scene_client() placed the square borders.
- */
 static void
 fx_client_update(Client *c, int gw, int gh, int ob, int ib, double s)
 {
@@ -397,8 +359,6 @@ fx_client_update(Client *c, int gw, int gh, int ob, int ib, double s)
 		d.radius = MAX(1, (int)lround(windowradius * s));
 
 	if (d.radius) {
-		/* one rounded ring per border instead of four strips; the
-		 * clipped region punches out the inside */
 		wlr_scene_rect_set_size(c->outer_border[0], gw, gh);
 		wlr_scene_node_set_position(&c->outer_border[0]->node, 0, 0);
 		fx_rect_round(c->outer_border[0], d.radius + bw,
@@ -416,7 +376,6 @@ fx_client_update(Client *c, int gw, int gh, int ob, int ib, double s)
 		}
 	} else if (c->outer_border[0]->corner_radius
 			|| !c->outer_border[1]->node.enabled) {
-		/* back to square strips (e.g. fullscreen) */
 		fx_rect_round(c->outer_border[0], 0, 0, 0, 0, 0, 0);
 		fx_rect_round(c->inner_border[0], 0, 0, 0, 0, 0, 0);
 		for (i = 0; i < 4; i++) {
@@ -441,7 +400,6 @@ fx_client_update(Client *c, int gw, int gh, int ob, int ib, double s)
 			a,
 		};
 		struct clipped_region clip = {
-			/* don't paint the shadow under the (translucent) window */
 			.area = { pad - ox, pad - oy, gw, gh },
 			.corner_radius = d.radius ? d.radius + bw : 0,
 			.corners = d.radius ? CORNER_LOCATION_ALL : CORNER_LOCATION_NONE,
