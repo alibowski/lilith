@@ -43,17 +43,21 @@
 #ifndef blur_radius
 #define blur_radius 5  /* sample offset per pass */
 #endif
+/* Post-blur grading: out = contrast * (in - 0.5) + 0.5 + (brightness - 1),
+ * then saturation, then +-noise/2 of dither. Neutral by default: a
+ * brightness below 1 shifts every channel down, which clips the darks of a
+ * dark wallpaper to black (hard-edged blotches) instead of dimming it. */
 #ifndef blur_noise
-#define blur_noise 0.02
+#define blur_noise 0.02  /* dither amplitude; hides 8-bit banding in smooth gradients */
 #endif
 #ifndef blur_brightness
-#define blur_brightness 0.9
+#define blur_brightness 1.0
 #endif
 #ifndef blur_contrast
-#define blur_contrast 0.9
+#define blur_contrast 1.0  /* < 1 pulls towards mid-grey: lifts darks, softens lights */
 #endif
 #ifndef blur_saturation
-#define blur_saturation 1.1
+#define blur_saturation 1.0
 #endif
 #ifndef blur_optimized
 #define blur_optimized 1  /* 1 = blur only the wallpaper, once (cheap); 0 = blur whatever is behind (windows too) every frame */
