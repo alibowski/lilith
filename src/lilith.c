@@ -404,6 +404,7 @@ static void fullscreennotify(struct wl_listener *listener, void *data);
 static void gpureset(struct wl_listener *listener, void *data);
 static void handlesig(int signo);
 static void inputdevice(struct wl_listener *listener, void *data);
+static void updatecapabilities(void);
 static int keybinding(uint32_t mods, xkb_keysym_t sym);
 static void keypress(struct wl_listener *listener, void *data);
 static void keypressmod(struct wl_listener *listener, void *data);
@@ -466,6 +467,7 @@ static void updatetitle(struct wl_listener *listener, void *data);
 static void urgent(struct wl_listener *listener, void *data);
 static void view(const Arg *arg);
 static void virtualkeyboard(struct wl_listener *listener, void *data);
+static void destroyvirtualkeyboard(struct wl_listener *listener, void *data);
 static void virtualpointer(struct wl_listener *listener, void *data);
 static Monitor *xytomon(double x, double y);
 static void xytonode(double x, double y, struct wlr_surface **psurface,
@@ -596,6 +598,7 @@ static struct wlr_session_lock_v1 *cur_lock;
 
 static struct wlr_seat *seat;
 static KeyboardGroup *kb_group;
+static unsigned int nvirtkeyboards;
 static unsigned int cursor_mode;
 static Client *grabc;
 static int grabcx, grabcy;
@@ -2155,7 +2158,6 @@ inputdevice(struct wl_listener *listener, void *data)
 {
 	struct wlr_input_device *device = data;
 	struct wlr_tablet_pad *pad = NULL;
-	uint32_t caps;
 
 	switch (device->type) {
 	case WLR_INPUT_DEVICE_KEYBOARD:
@@ -2177,8 +2179,21 @@ inputdevice(struct wl_listener *listener, void *data)
 		break;
 	}
 
-	caps = WL_SEAT_CAPABILITY_POINTER;
-	if (!wl_list_empty(&kb_group->wlr_group->devices))
+	updatecapabilities();
+}
+
+/* We always advertise a pointer (the cursor exists even without a mouse);
+ * a keyboard is advertised as soon as a physical keyboard or a virtual one
+ * (zwp_virtual_keyboard_v1, e.g. wtype) exists. Virtual devices never pass
+ * through inputdevice(), so their handlers call this too: without it a
+ * headless session with only virtual input reports capabilities 0 and
+ * clients never get a wl_pointer/wl_keyboard. */
+void
+updatecapabilities(void)
+{
+	uint32_t caps = WL_SEAT_CAPABILITY_POINTER;
+
+	if (!wl_list_empty(&kb_group->wlr_group->devices) || nvirtkeyboards)
 		caps |= WL_SEAT_CAPABILITY_KEYBOARD;
 	wlr_seat_set_capabilities(seat, caps);
 }
@@ -5084,9 +5099,19 @@ virtualkeyboard(struct wl_listener *listener, void *data)
 	struct wlr_virtual_keyboard_v1 *kb = data;
 	KeyboardGroup *group = createkeyboardgroup();
 	wlr_keyboard_set_keymap(&kb->keyboard, group->wlr_group->keyboard.keymap);
-	LISTEN(&kb->keyboard.base.events.destroy, &group->destroy, destroykeyboardgroup);
+	LISTEN(&kb->keyboard.base.events.destroy, &group->destroy, destroyvirtualkeyboard);
 
 	wlr_keyboard_group_add_keyboard(group->wlr_group, &kb->keyboard);
+	nvirtkeyboards++;
+	updatecapabilities();
+}
+
+void
+destroyvirtualkeyboard(struct wl_listener *listener, void *data)
+{
+	destroykeyboardgroup(listener, data);
+	nvirtkeyboards--;
+	updatecapabilities();
 }
 
 void
@@ -5098,6 +5123,7 @@ virtualpointer(struct wl_listener *listener, void *data)
 	wlr_cursor_attach_input_device(cursor, device);
 	if (event->suggested_output)
 		wlr_cursor_map_input_to_output(cursor, device, event->suggested_output);
+	updatecapabilities();
 }
 
 Monitor *
