@@ -67,6 +67,14 @@ static size_t bar_vol_len;
 static struct { uint32_t rgba; pixman_image_t *img; } bar_solids[BAR_NSOLID];
 static int bar_solid_next;
 
+/* Corner radius of the bar background and of tag highlight pills (0 = square). */
+#ifndef BARRADIUS
+#define BARRADIUS 0
+#endif
+#ifndef BARTAGRADIUS
+#define BARTAGRADIUS 0
+#endif
+
 static int bar_imin(int a, int b) { return a < b ? a : b; }
 static int bar_imax(int a, int b) { return a > b ? a : b; }
 
@@ -708,7 +716,7 @@ bar_draw_tags(BarCtx *k, int pos)
 		if (bg & 0xff) {
 			bar_tile(k, px[i], k->tl[i], k->cs + bartaginset, k->ct - 2 * bartaginset,
 					&tx, &ty, &tw, &th);
-			bar_rect(img, tx, ty, tw, th, bg);
+			bar_rrect(img, tx, ty, tw, th, BARTAGRADIUS, bg);
 		}
 	}
 
@@ -717,7 +725,7 @@ bar_draw_tags(BarCtx *k, int pos)
 		if (pbg & 0xff) {
 			bar_tile(k, (int)(k->pillx + 0.5), (int)(k->pilll + 0.5),
 					k->cs + bartaginset, k->ct - 2 * bartaginset, &tx, &ty, &tw, &th);
-			bar_rect(img, tx, ty, tw, th, pbg);
+			bar_rrect(img, tx, ty, tw, th, BARTAGRADIUS, pbg);
 		}
 		for (i = 0; i < TAGCOUNT; i++) {
 			if (!k->tl[i] || !(k->urg & (1u << i)))
@@ -726,7 +734,7 @@ bar_draw_tags(BarCtx *k, int pos)
 			if (bg & 0xff) {
 				bar_tile(k, px[i], k->tl[i], k->cs + bartaginset,
 						k->ct - 2 * bartaginset, &tx, &ty, &tw, &th);
-				bar_rect(img, tx, ty, tw, th, bg);
+				bar_rrect(img, tx, ty, tw, th, BARTAGRADIUS, bg);
 			}
 		}
 	}
@@ -898,9 +906,12 @@ bar_draw(Monitor *m)
 	memset(m->bar_tagw, 0, sizeof(m->bar_tagw));
 	m->bar_statusx = m->bar_statusw = 0;
 
+	if (BARRADIUS > 0)
+		bar_rect(img, 0, 0, Sw, Sh, 0x00000000);
 	if (b > 0)
-		bar_rect(img, 0, 0, Sw, Sh, barcolors[SchemeBorder][1]);
-	bar_rect(img, b, b, Sw - 2 * b, Sh - 2 * b, barcolors[SchemeBar][1]);
+		bar_rrect(img, 0, 0, Sw, Sh, BARRADIUS, barcolors[SchemeBorder][1]);
+	bar_rrect(img, b, b, Sw - 2 * b, Sh - 2 * b, BARRADIUS > b ? BARRADIUS - b : 0,
+			barcolors[SchemeBar][1]);
 
 	for (i = 0; i < TAGCOUNT; i++) {
 		uint32_t bit = 1u << i;

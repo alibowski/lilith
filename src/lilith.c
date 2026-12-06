@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/wait.h>
+#include <sys/inotify.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
@@ -644,6 +645,17 @@ static struct wlr_xwayland *xwayland;
 
 #define SCROLL_UP 0x14b
 #define SCROLL_DOWN 0x14c
+
+/* Live colours: a config may bind its colour arrays to keys of a plain-text
+ * palette file ("key RRGGBB" per line, e.g. rendered by pywal). When
+ * LIVECOLORS_FILE is defined, lilith loads the file at startup and reloads it
+ * whenever it is rewritten, recolouring borders, background and bar in place. */
+typedef struct {
+	const char *key;   /* palette key, e.g. "background", "color4" */
+	float *f;          /* float[4] RGBA target, or NULL */
+	uint32_t *u;       /* 0xRRGGBBAA target, or NULL */
+	uint8_t alpha;     /* alpha applied to the loaded colour */
+} LiveColor;
 
 #include "config.h"
 
@@ -3538,6 +3550,131 @@ setsel(struct wl_listener *listener, void *data)
 	wlr_seat_set_selection(seat, event->source, event->serial);
 }
 
+#ifdef LIVECOLORS_FILE
+static int livecolors_wd = -1;
+static char livecolors_dir[4096], livecolors_name[256];
+
+static int
+livecolors_hex(const char *h, uint32_t *rgb)
+{
+	char *end;
+	unsigned long v;
+	if (*h == '#')
+		h++;
+	v = strtoul(h, &end, 16);
+	if (end - h != 6)
+		return 0;
+	*rgb = (uint32_t)v;
+	return 1;
+}
+
+static void
+livecolors_load(void)
+{
+	char path[4400], line[256], key[64], val[64];
+	FILE *f;
+	Client *c, *sel;
+	Monitor *m;
+	uint32_t rgb;
+	size_t i;
+	int changed = 0;
+
+	snprintf(path, sizeof(path), "%s/%s", livecolors_dir, livecolors_name);
+	if (!(f = fopen(path, "r")))
+		return;
+	while (fgets(line, sizeof(line), f)) {
+		if (sscanf(line, "%63s %63s", key, val) != 2 || !livecolors_hex(val, &rgb))
+			continue;
+		for (i = 0; i < LENGTH(livecolors); i++) {
+			const LiveColor *lc = &livecolors[i];
+			if (strcmp(lc->key, key))
+				continue;
+			if (lc->f) {
+				lc->f[0] = ((rgb >> 16) & 0xff) / 255.0f;
+				lc->f[1] = ((rgb >> 8) & 0xff) / 255.0f;
+				lc->f[2] = (rgb & 0xff) / 255.0f;
+				lc->f[3] = lc->alpha / 255.0f;
+			}
+			if (lc->u)
+				*lc->u = (rgb << 8) | lc->alpha;
+			changed = 1;
+		}
+	}
+	fclose(f);
+	if (!changed || !scene)
+		return;
+
+	wlr_scene_rect_set_color(root_bg, rootcolor);
+	wl_list_for_each(m, &mons, link) {
+		if (m->fullscreen_bg)
+			wlr_scene_rect_set_color(m->fullscreen_bg, fullscreen_bg);
+		if (m->wp_bg)
+			wlr_scene_rect_set_color(m->wp_bg, wallpaper_bgcolor);
+	}
+	sel = selmon ? focustop(selmon) : NULL;
+	wl_list_for_each(c, &clients, link) {
+		if (client_is_unmanaged(c) || !c->inner_border[0])
+			continue;
+		if (c->isurgent)
+			client_set_border_color(c, urgent_inner_border_color, urgent_outer_border_color);
+		else if (c == sel)
+			client_set_border_color(c, focused_inner_border_color, focused_outer_border_color);
+		else
+			client_set_border_color(c, unfocused_inner_border_color, unfocused_outer_border_color);
+	}
+	bar_draw_all();
+}
+
+static int
+livecolors_event(int fd, uint32_t mask, void *data)
+{
+	char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+	const struct inotify_event *ev;
+	ssize_t n;
+	int hit = 0;
+
+	while ((n = read(fd, buf, sizeof(buf))) > 0) {
+		for (char *p = buf; p < buf + n; p += sizeof(*ev) + ev->len) {
+			ev = (const struct inotify_event *)p;
+			if (ev->len && !strcmp(ev->name, livecolors_name))
+				hit = 1;
+		}
+	}
+	if (hit)
+		livecolors_load();
+	return 0;
+}
+
+static void
+livecolors_init(void)
+{
+	const char *file = getenv("LILITH_COLORS"), *home = getenv("HOME"), *slash;
+	char path[4096];
+	int fd;
+
+	if (!file || !*file)
+		file = LIVECOLORS_FILE;
+	if (file[0] == '~' && file[1] == '/' && home)
+		snprintf(path, sizeof(path), "%s%s", home, file + 1);
+	else
+		snprintf(path, sizeof(path), "%s", file);
+	if (!(slash = strrchr(path, '/')))
+		return;
+	snprintf(livecolors_name, sizeof(livecolors_name), "%s", slash + 1);
+	snprintf(livecolors_dir, sizeof(livecolors_dir), "%.*s", (int)(slash - path), path);
+
+	livecolors_load();
+	if ((fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC)) < 0)
+		return;
+	livecolors_wd = inotify_add_watch(fd, livecolors_dir, IN_CLOSE_WRITE | IN_MOVED_TO);
+	if (livecolors_wd < 0) {
+		close(fd);
+		return;
+	}
+	wl_event_loop_add_fd(event_loop, fd, WL_EVENT_READABLE, livecolors_event, NULL);
+}
+#endif
+
 void
 setup(void)
 {
@@ -3708,6 +3845,9 @@ setup(void)
 #endif
 
 	bar_init();
+#ifdef LIVECOLORS_FILE
+	livecolors_init();
+#endif
 }
 
 void
