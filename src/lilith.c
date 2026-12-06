@@ -6232,7 +6232,9 @@ zoomlod_level(struct wlr_scene_buffer *buf, struct wlr_surface *surf, double osc
 		double t = sw; sw = sh; sh = t;
 	}
 	r = MIN(buf->dst_width * oscale / sw, buf->dst_height * oscale / sh);
-	while (r < 0.5 && level < ZOOMLOD_MAX) {
+	/* a hair below one half, bilinear is still a 2x2 box filter, while a
+	 * halved copy would get stretched by a fraction of a pixel and blur */
+	while (r < 0.49 && level < ZOOMLOD_MAX) {
 		r *= 2.0;
 		level++;
 	}
