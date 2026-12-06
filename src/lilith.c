@@ -160,6 +160,10 @@ typedef struct {
 	int opening;
 	int was_vis;
 	struct wlr_scene_tree *open_tree;
+	/* togglefillmax: geometry before filling and the filled geometry,
+	 * both relative to the tag's canvas offset so panning keeps them valid */
+	int fillmax;
+	struct wlr_box fill_prev, fill_geom;
 } Client;
 
 typedef struct {
@@ -426,6 +430,10 @@ static void startdrag(struct wl_listener *listener, void *data);
 static void tag(const Arg *arg);
 static void tagmon(const Arg *arg);
 static void togglefullscreen(const Arg *arg);
+static void togglefillmax(const Arg *arg);
+static void fillmax_toggle(Client *c);
+static int fillmax_active(Client *c);
+static void fillmax_clear(Client *c);
 static void togglefakefullscreen(const Arg *arg);
 static void snaptoposition(const Arg *arg);
 static void toggletag(const Arg *arg);
@@ -1199,7 +1207,8 @@ commitnotify(struct wl_listener *listener, void *data)
 		setmon(c, NULL, 0);
 
 		wlr_xdg_toplevel_set_wm_capabilities(c->surface.xdg->toplevel,
-				WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN);
+				WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN
+				| WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE);
 		if (c->decoration)
 			requestdecorationmode(&c->set_decoration_mode, c->decoration);
 		wlr_xdg_toplevel_set_size(c->surface.xdg->toplevel, 0, 0);
@@ -1769,6 +1778,7 @@ destroynotify(struct wl_listener *listener, void *data)
 		wl_list_remove(&c->configure.link);
 		wl_list_remove(&c->dissociate.link);
 		wl_list_remove(&c->set_hints.link);
+		wl_list_remove(&c->maximize.link);
 	} else
 #endif
 	{
@@ -2908,9 +2918,30 @@ void
 maximizenotify(struct wl_listener *listener, void *data)
 {
 	Client *c = wl_container_of(listener, c, maximize);
-	if (c->surface.xdg->initialized
-			&& wl_resource_get_version(c->surface.xdg->toplevel->resource)
-					< XDG_TOPLEVEL_WM_CAPABILITIES_SINCE_VERSION)
+	int want;
+
+	/* Maximise means "fill the gaps" here: grow into the free space
+	 * around the window without covering its neighbours. */
+#ifdef XWAYLAND
+	if (client_is_x11(c)) {
+		if (c->mon && client_surface(c) && client_surface(c)->mapped
+				&& !c->isfullscreen)
+			fillmax_toggle(c);
+		return;
+	}
+#endif
+	if (!c->surface.xdg->initialized)
+		return;
+	want = c->surface.xdg->toplevel->requested.maximized;
+	if (!c->mon || !client_surface(c)->mapped || c->isfullscreen) {
+		wlr_xdg_surface_schedule_configure(c->surface.xdg);
+		return;
+	}
+	if (want != fillmax_active(c))
+		fillmax_toggle(c);
+	else if (!want && c->fillmax)
+		fillmax_clear(c);
+	else
 		wlr_xdg_surface_schedule_configure(c->surface.xdg);
 }
 
@@ -3386,6 +3417,9 @@ resize(Client *c, struct wlr_box geo, int interact)
 	bbox = interact ? &sgeom : &c->mon->w;
 
 	client_set_bounds(c, geo.width, geo.height);
+	if (c->fillmax && (geo.width != c->fill_geom.width
+			|| geo.height != c->fill_geom.height))
+		fillmax_clear(c);
 	c->geom = geo;
 	if (c->mon && fabs(c->mon->zoom_scale - 1.0) >= 1e-9) {
 		c->geom.width  = MAX(1 + 2 * (int)c->bw, c->geom.width);
@@ -4165,6 +4199,194 @@ togglefullscreen(const Arg *arg)
 		setfullscreen(sel, !sel->isfullscreen);
 }
 
+/* Tell an xdg client whether it is maximised (X11 windows already get the
+ * maximised hint from client_set_tiled at map time). */
+static void
+fillmax_set_state(Client *c, int on)
+{
+#ifdef XWAYLAND
+	if (client_is_x11(c))
+		return;
+#endif
+	if (c->surface.xdg->initialized)
+		wlr_xdg_toplevel_set_maximized(c->surface.xdg->toplevel, on);
+}
+
+void
+fillmax_clear(Client *c)
+{
+	if (!c->fillmax)
+		return;
+	c->fillmax = 0;
+	fillmax_set_state(c, 0);
+}
+
+/* Is c still at the geometry togglefillmax gave it? */
+int
+fillmax_active(Client *c)
+{
+	int t;
+
+	if (!c->fillmax || !c->mon)
+		return 0;
+	t = getcurrenttag(c->mon);
+	return c->geom.x - c->mon->canvas[t].cx == c->fill_geom.x
+		&& c->geom.y - c->mon->canvas[t].cy == c->fill_geom.y
+		&& c->geom.width == c->fill_geom.width
+		&& c->geom.height == c->fill_geom.height;
+}
+
+/*
+ * Largest rectangle that contains the window's rectangle w, lies inside the
+ * bounds (bl,bt)-(br,bb) and keeps a gap g from every other visible window.
+ * Exact: a maximal rectangle's left edge is a bound, w's own left edge or
+ * an obstacle's right edge + g (likewise right), so try every left/right
+ * pair and take the tallest top/bottom each pair allows.
+ * Obstacles already overlapping w cannot be avoided and are ignored; one
+ * closer than g only pins the edge facing it.
+ */
+static struct wlr_box
+fillmax_compute(Client *c, struct wlr_box w, int bl, int bt, int br, int bb, int g,
+		const struct wlr_box *extra)
+{
+	enum { MAXOBS = 256 };
+	struct wlr_box obs[MAXOBS];
+	int xl[MAXOBS + 2], xr[MAXOBS + 2];
+	int n = 0, nl = 0, nr = 0, i, j, k;
+	int wl = w.x, wt = w.y, wr = w.x + w.width, wb = w.y + w.height;
+	long best = -1;
+	struct wlr_box res = w;
+	Client *o;
+
+	wl_list_for_each(o, &clients, link) {
+		struct wlr_box b = o->geom;
+		if (o == c || !VISIBLEON(o, c->mon) || o->isfullscreen
+				|| !client_surface(o) || !client_surface(o)->mapped)
+			continue;
+		if (b.x < wr && b.x + b.width > wl && b.y < wb && b.y + b.height > wt)
+			continue; /* already overlapping: unavoidable */
+		if (n < MAXOBS - 1)
+			obs[n++] = b;
+	}
+	if (extra && !(extra->x < wr && extra->x + extra->width > wl
+			&& extra->y < wb && extra->y + extra->height > wt))
+		obs[n++] = *extra; /* MAXOBS leaves room: n <= MAXOBS - 1 here */
+
+	bl = MIN(bl, wl); bt = MIN(bt, wt);
+	br = MAX(br, wr); bb = MAX(bb, wb);
+
+	xl[nl++] = bl; xl[nl++] = wl;
+	xr[nr++] = br; xr[nr++] = wr;
+	for (i = 0; i < n; i++) {
+		int e = obs[i].x + obs[i].width + g, s = obs[i].x - g;
+		if (e > bl && e < wl) xl[nl++] = e;
+		if (s < br && s > wr) xr[nr++] = s;
+	}
+
+	for (i = 0; i < nl; i++) {
+		for (j = 0; j < nr; j++) {
+			int L = xl[i], R = xr[j], T = bt, B = bb, ok = 1;
+			long area;
+			for (k = 0; k < n && ok; k++) {
+				struct wlr_box *b = &obs[k];
+				int ol = b->x, ot = b->y;
+				int or_ = b->x + b->width, ob = b->y + b->height;
+				if (ob <= wt || ot >= wb) {
+					/* above or below w: limits T/B if the span reaches it */
+					if (ol - g >= R || or_ + g <= L)
+						continue;
+					if (ob <= wt)
+						T = MAX(T, MIN(wt, ob + g));
+					else
+						B = MIN(B, MAX(wb, ot - g));
+				} else if (or_ <= wl) {
+					/* left of w: the span must stay clear of it */
+					if (L < MIN(wl, or_ + g))
+						ok = 0;
+				} else {
+					/* right of w */
+					if (R > MAX(wr, ol - g))
+						ok = 0;
+				}
+			}
+			if (!ok)
+				continue;
+			area = (long)(R - L) * (B - T);
+			if (area > best) {
+				best = area;
+				res = (struct wlr_box){ L, T, R - L, B - T };
+			}
+		}
+	}
+	return res;
+}
+
+void
+fillmax_toggle(Client *c)
+{
+	Monitor *m = c->mon;
+	struct wlr_box geo, bar, *barp = NULL;
+	double s, px, py;
+	int t, g = WINDOW_GAP, minsz = 1 + 2 * (int)c->bw;
+
+	if (!m || c->isfullscreen || !client_surface(c) || !client_surface(c)->mapped)
+		return;
+	t = getcurrenttag(m);
+
+	if (fillmax_active(c)) {
+		geo = c->fill_prev;
+		geo.x += m->canvas[t].cx;
+		geo.y += m->canvas[t].cy;
+		geo.width  = MAX(minsz, geo.width);
+		geo.height = MAX(minsz, geo.height);
+		fillmax_clear(c);
+		resize(c, geo, 0);
+		return;
+	}
+
+	/* The visible part of the canvas: the usable area (bar excluded)
+	 * mapped back through the current zoom and pan. */
+	s = fabs(m->zoom_scale) > 1e-9 ? m->zoom_scale : 1.0;
+	px = m->zoom_pan_x;
+	py = m->zoom_pan_y;
+	/* A bar that floats above the windows reserves nothing, but filling
+	 * underneath it would hide the window's top (tabs, title bar), so
+	 * treat it as one more neighbour. */
+	if (m->bar_vis && m->bar_float && m->bar_above && m->bar_area.width > 0) {
+		bar.x = (int)floor((m->bar_area.x - px) / s);
+		bar.y = (int)floor((m->bar_area.y - py) / s);
+		bar.width  = (int)ceil(m->bar_area.width / s);
+		bar.height = (int)ceil(m->bar_area.height / s);
+		barp = &bar;
+	}
+	geo = fillmax_compute(c, c->geom,
+			(int)ceil((m->w.x - px) / s) + g,
+			(int)ceil((m->w.y - py) / s) + g,
+			(int)floor((m->w.x + m->w.width - px) / s) - g,
+			(int)floor((m->w.y + m->w.height - py) / s) - g, g, barp);
+	geo.width  = MAX(minsz, geo.width);
+	geo.height = MAX(minsz, geo.height);
+
+	c->fill_prev = c->geom;
+	c->fill_prev.x -= m->canvas[t].cx;
+	c->fill_prev.y -= m->canvas[t].cy;
+	c->fillmax = 0;
+	resize(c, geo, 0);
+	c->fill_geom = c->geom;
+	c->fill_geom.x -= m->canvas[t].cx;
+	c->fill_geom.y -= m->canvas[t].cy;
+	c->fillmax = 1;
+	fillmax_set_state(c, 1);
+}
+
+void
+togglefillmax(const Arg *arg)
+{
+	Client *c = focustop(selmon);
+	if (c)
+		fillmax_toggle(c);
+}
+
 void
 togglefakefullscreen(const Arg *arg)
 {
@@ -4757,6 +4979,7 @@ createnotifyx11(struct wl_listener *listener, void *data)
 	LISTEN(&xsurface->events.request_activate, &c->activate, activatex11);
 	LISTEN(&xsurface->events.request_configure, &c->configure, configurex11);
 	LISTEN(&xsurface->events.request_fullscreen, &c->fullscreen, fullscreennotify);
+	LISTEN(&xsurface->events.request_maximize, &c->maximize, maximizenotify);
 	LISTEN(&xsurface->events.set_hints, &c->set_hints, sethints);
 	LISTEN(&xsurface->events.set_title, &c->set_title, updatetitle);
 }
@@ -5628,8 +5851,10 @@ zoom_frame(Monitor *m)
 	end_pan_x = m->zoom_anchor_fx - m->zoom_anchor_lx * target_s;
 	end_pan_y = m->zoom_anchor_fy - m->zoom_anchor_ly * target_s;
 
+	/* wlr_output.refresh also covers custom modes, where current_mode is
+	 * NULL (headless/nested outputs); fall back to 60 Hz if unknown. */
 	m->zoom_anim_t += 1.0 / (zoomduration *
-		((double)m->wlr_output->current_mode->refresh / 1000.0));
+		((m->wlr_output->refresh > 0 ? m->wlr_output->refresh : 60000) / 1000.0));
 	if (m->zoom_anim_t > 1.0)
 		m->zoom_anim_t = 1.0;
 
