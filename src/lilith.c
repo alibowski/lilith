@@ -5415,7 +5415,9 @@ createnotifyx11(struct wl_listener *listener, void *data)
 	c = xsurface->data = ecalloc(1, sizeof(*c));
 	c->surface.xwayland = xsurface;
 	c->type = X11;
-	c->bw = client_is_unmanaged(c) ? 0 : innerborderpx;
+	c->ibw = client_is_unmanaged(c) ? 0 : innerborderpx;
+	c->obw = client_is_unmanaged(c) ? 0 : outerborderpx;
+	c->bw = c->ibw + c->obw;
 
 	LISTEN(&xsurface->events.associate, &c->associate, associatex11);
 	LISTEN(&xsurface->events.destroy, &c->destroy, destroynotify);
