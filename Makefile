@@ -12,7 +12,7 @@ LILITHDEVCFLAGS = -g -Wpedantic -Wall -Wextra -Wdeclaration-after-statement \
 	-Werror=implicit -Werror=return-type -Werror=incompatible-pointer-types \
 	-Wfloat-conversion
 
-PKGS      = wayland-server xkbcommon libinput libdrm fcft pixman-1 $(XLIBS)
+PKGS      = wayland-server xkbcommon libinput libdrm fcft pixman-1 libjpeg $(XLIBS)
 LILITHCFLAGS = `$(PKG_CONFIG) --cflags $(PKGS)` $(WLR_INCS) $(LILITHCPPFLAGS) $(LILITHDEVCFLAGS) $(CFLAGS)
 LDLIBS    = `$(PKG_CONFIG) --libs $(PKGS)` $(WLR_LIBS) -lm $(LIBS)
 

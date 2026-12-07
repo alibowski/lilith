@@ -1,8 +1,10 @@
 #include <drm_fourcc.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <jpeglib.h>
 #include <malloc.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <sys/stat.h>
 #include <wlr/interfaces/wlr_buffer.h>
 
@@ -153,84 +155,224 @@ wp_flushrow(uint32_t *dst, const float *acc, const float *wx, float wy, int dw)
 	}
 }
 
-static uint32_t *
-wp_resample(const unsigned char *src, int sw, int sh, int n, int dw, int dh)
-{
+typedef struct {
+	int sw, sh, dw, dh, y;
+	double fx, fy;
+	float *hrow, *acc0, *acc1, *wx;
+	float wy0, wy1;
 	uint32_t *dst;
-	float *hrow, *acc0, *acc1, *wx, *t;
-	float wy0 = 0.0f, wy1 = 0.0f;
-	double fx = (double)dw / sw, fy = (double)dh / sh;
-	int i, j, k, y = 0;
+} WpScale;
 
-	dst = malloc((size_t)dw * (size_t)dh * 4);
-	hrow = calloc((size_t)dw * 4, sizeof(float));
-	acc0 = calloc((size_t)dw * 4, sizeof(float));
-	acc1 = calloc((size_t)dw * 4, sizeof(float));
-	wx = calloc((size_t)dw, sizeof(float));
-	if (!dst || !hrow || !acc0 || !acc1 || !wx) {
-		free(dst);
-		dst = NULL;
-		goto out;
+static void
+wp_scale_free(WpScale *r)
+{
+	free(r->hrow);
+	free(r->acc0);
+	free(r->acc1);
+	free(r->wx);
+	r->hrow = r->acc0 = r->acc1 = r->wx = NULL;
+}
+
+static int
+wp_scale_init(WpScale *r, int sw, int sh, int dw, int dh)
+{
+	int i;
+
+	memset(r, 0, sizeof(*r));
+	r->sw = sw;
+	r->sh = sh;
+	r->dw = dw;
+	r->dh = dh;
+	r->fx = (double)dw / sw;
+	r->fy = (double)dh / sh;
+	r->dst = malloc((size_t)dw * (size_t)dh * 4);
+	r->hrow = calloc((size_t)dw * 4, sizeof(float));
+	r->acc0 = calloc((size_t)dw * 4, sizeof(float));
+	r->acc1 = calloc((size_t)dw * 4, sizeof(float));
+	r->wx = calloc((size_t)dw, sizeof(float));
+	if (!r->dst || !r->hrow || !r->acc0 || !r->acc1 || !r->wx) {
+		free(r->dst);
+		r->dst = NULL;
+		wp_scale_free(r);
+		return 0;
 	}
 	for (i = 0; i < sw; i++) {
-		double a = i * fx, b = (i + 1) * fx;
+		double a = i * r->fx, b = (i + 1) * r->fx;
 		int x = MIN(dw - 1, (int)a);
-		wx[x] += (float)(MIN(b, x + 1.0) - a);
+		r->wx[x] += (float)(MIN(b, x + 1.0) - a);
 		if (b > x + 1.0 && x + 1 < dw)
-			wx[x + 1] += (float)(b - (x + 1.0));
+			r->wx[x + 1] += (float)(b - (x + 1.0));
+	}
+	return 1;
+}
+
+static void
+wp_scale_row(WpScale *r, int j, const unsigned char *s, int n)
+{
+	int i, k, dw = r->dw;
+	double a = j * r->fy, b = (j + 1) * r->fy, w0, w1;
+	float *t;
+
+	if (!r->dst || r->y >= r->dh)
+		return;
+	memset(r->hrow, 0, (size_t)dw * 4 * sizeof(float));
+	for (i = 0; i < r->sw; i++, s += n) {
+		double xa = i * r->fx, xb = (i + 1) * r->fx;
+		int x = MIN(dw - 1, (int)xa);
+		float p[4], al, c0, c1;
+		al = n == 2 || n == 4 ? s[n - 1] / 255.0f : 1.0f;
+		p[0] = s[0] * al;
+		p[1] = (n >= 3 ? s[1] : s[0]) * al;
+		p[2] = (n >= 3 ? s[2] : s[0]) * al;
+		p[3] = al * 255.0f;
+		c0 = (float)(MIN(xb, x + 1.0) - xa);
+		c1 = xb > x + 1.0 && x + 1 < dw ? (float)(xb - (x + 1.0)) : 0.0f;
+		for (k = 0; k < 4; k++) {
+			r->hrow[x * 4 + k] += p[k] * c0;
+			if (c1 > 0.0f)
+				r->hrow[(x + 1) * 4 + k] += p[k] * c1;
+		}
 	}
 
-	for (j = 0; j < sh && y < dh; j++) {
-		const unsigned char *s = src + (size_t)j * sw * n;
-		double a = j * fy, b = (j + 1) * fy, w0, w1;
-
-		memset(hrow, 0, (size_t)dw * 4 * sizeof(float));
-		for (i = 0; i < sw; i++, s += n) {
-			double xa = i * fx, xb = (i + 1) * fx;
-			int x = MIN(dw - 1, (int)xa);
-			float p[4], al, c0, c1;
-			al = n == 2 || n == 4 ? s[n - 1] / 255.0f : 1.0f;
-			p[0] = s[0] * al;
-			p[1] = (n >= 3 ? s[1] : s[0]) * al;
-			p[2] = (n >= 3 ? s[2] : s[0]) * al;
-			p[3] = al * 255.0f;
-			c0 = (float)(MIN(xb, x + 1.0) - xa);
-			c1 = xb > x + 1.0 && x + 1 < dw ? (float)(xb - (x + 1.0)) : 0.0f;
-			for (k = 0; k < 4; k++) {
-				hrow[x * 4 + k] += p[k] * c0;
-				if (c1 > 0.0f)
-					hrow[(x + 1) * 4 + k] += p[k] * c1;
-			}
-		}
-
-		w0 = MIN(b, y + 1.0) - MAX(a, (double)y);
-		w1 = b > y + 1.0 && y + 1 < dh ? b - (y + 1.0) : 0.0;
-		for (i = 0; i < dw * 4; i++) {
-			acc0[i] += hrow[i] * (float)w0;
-			if (w1 > 0.0)
-				acc1[i] += hrow[i] * (float)w1;
-		}
-		wy0 += (float)w0;
-		wy1 += (float)w1;
-		if (b >= y + 1.0 - 1e-9 || j == sh - 1) {
-			wp_flushrow(dst + (size_t)y * dw, acc0, wx, wy0, dw);
-			y++;
-			t = acc0;
-			acc0 = acc1;
-			acc1 = t;
-			memset(acc1, 0, (size_t)dw * 4 * sizeof(float));
-			wy0 = wy1;
-			wy1 = 0.0f;
-		}
+	w0 = MIN(b, r->y + 1.0) - MAX(a, (double)r->y);
+	w1 = b > r->y + 1.0 && r->y + 1 < r->dh ? b - (r->y + 1.0) : 0.0;
+	for (i = 0; i < dw * 4; i++) {
+		r->acc0[i] += r->hrow[i] * (float)w0;
+		if (w1 > 0.0)
+			r->acc1[i] += r->hrow[i] * (float)w1;
 	}
-	for (; y < dh; y++)
-		memcpy(dst + (size_t)y * dw, dst + (size_t)MAX(0, y - 1) * dw, (size_t)dw * 4);
-out:
-	free(hrow);
-	free(acc0);
-	free(acc1);
-	free(wx);
+	r->wy0 += (float)w0;
+	r->wy1 += (float)w1;
+	if (b >= r->y + 1.0 - 1e-9 || j == r->sh - 1) {
+		wp_flushrow(r->dst + (size_t)r->y * dw, r->acc0, r->wx, r->wy0, dw);
+		r->y++;
+		t = r->acc0;
+		r->acc0 = r->acc1;
+		r->acc1 = t;
+		memset(r->acc1, 0, (size_t)dw * 4 * sizeof(float));
+		r->wy0 = r->wy1;
+		r->wy1 = 0.0f;
+	}
+}
+
+static uint32_t *
+wp_scale_finish(WpScale *r, int ok)
+{
+	uint32_t *dst = r->dst;
+
+	wp_scale_free(r);
+	r->dst = NULL;
+	if (!dst || !ok) {
+		free(dst);
+		return NULL;
+	}
+	for (; r->y < r->dh; r->y++)
+		memcpy(dst + (size_t)r->y * r->dw, dst + (size_t)MAX(0, r->y - 1) * r->dw, (size_t)r->dw * 4);
 	return dst;
+}
+
+typedef struct {
+	struct jpeg_error_mgr pub;
+	jmp_buf jb;
+} WpJpegErr;
+
+typedef struct {
+	int w, h, n, y;
+	unsigned char *px;
+	FILE *f;
+	struct jpeg_decompress_struct jpg;
+	WpJpegErr err;
+	unsigned char *row;
+} WpSrc;
+
+static void
+wp_jpeg_fail(j_common_ptr c)
+{
+	longjmp(((WpJpegErr *)c->err)->jb, 1);
+}
+
+static void
+wp_jpeg_quiet(j_common_ptr c)
+{
+}
+
+static void
+wp_src_close(WpSrc *s)
+{
+	if (s->f) {
+		jpeg_destroy_decompress(&s->jpg);
+		fclose(s->f);
+		s->f = NULL;
+	}
+	free(s->row);
+	stbi_image_free(s->px);
+	s->row = s->px = NULL;
+}
+
+static int
+wp_jpeg_open(WpSrc *s, const char *path)
+{
+	unsigned char magic[3];
+
+	if (!(s->f = fopen(path, "rb")))
+		return 0;
+	if (fread(magic, 1, 3, s->f) != 3 || magic[0] != 0xff || magic[1] != 0xd8 || magic[2] != 0xff) {
+		fclose(s->f);
+		s->f = NULL;
+		return 0;
+	}
+	rewind(s->f);
+	s->jpg.err = jpeg_std_error(&s->err.pub);
+	s->err.pub.error_exit = wp_jpeg_fail;
+	s->err.pub.output_message = wp_jpeg_quiet;
+	jpeg_create_decompress(&s->jpg);
+	if (setjmp(s->err.jb)) {
+		wp_src_close(s);
+		return 0;
+	}
+	jpeg_stdio_src(&s->jpg, s->f);
+	jpeg_read_header(&s->jpg, TRUE);
+	if (s->jpg.jpeg_color_space == JCS_CMYK || s->jpg.jpeg_color_space == JCS_YCCK) {
+		wp_src_close(s);
+		return 0;
+	}
+	s->n = s->jpg.num_components == 1 ? 1 : 3;
+	s->jpg.out_color_space = s->n == 1 ? JCS_GRAYSCALE : JCS_RGB;
+	s->jpg.dct_method = JDCT_ISLOW;
+	jpeg_start_decompress(&s->jpg);
+	s->w = (int)s->jpg.output_width;
+	s->h = (int)s->jpg.output_height;
+	if (s->w <= 0 || s->h <= 0 || s->w > (1 << 24) / 4 || s->h > (1 << 24) / 4
+			|| !(s->row = malloc((size_t)s->w * (size_t)s->n))) {
+		wp_src_close(s);
+		return 0;
+	}
+	return 1;
+}
+
+static int
+wp_src_open(WpSrc *s, const char *path)
+{
+	memset(s, 0, sizeof(*s));
+	if (wp_jpeg_open(s, path))
+		return 1;
+	memset(s, 0, sizeof(*s));
+	return (s->px = stbi_load(path, &s->w, &s->h, &s->n, 0)) != NULL;
+}
+
+static const unsigned char *
+wp_src_row(WpSrc *s)
+{
+	JSAMPROW row = s->row;
+
+	if (s->px)
+		return s->y < s->h ? s->px + (size_t)s->y++ * s->w * s->n : NULL;
+	if (setjmp(s->err.jb))
+		return NULL;
+	if (jpeg_read_scanlines(&s->jpg, &row, 1) != 1)
+		return NULL;
+	s->y++;
+	return s->row;
 }
 
 static void
@@ -336,15 +478,20 @@ wp_prepare(WpJob *j)
 {
 	WpInfo *in = &j->info;
 	const WpFocus *rule;
-	unsigned char *src;
-	int w, h, n;
+	const unsigned char *row;
+	WpScale img, blur;
+	WpSrc src;
+	int w, h, n, y, ok, corrupt = 0;
 	double s = 1.0, cover, contain, kb;
 
 	memset(in, 0, sizeof(*in));
-	if (!(src = stbi_load(j->path, &w, &h, &n, 0))) {
+	if (!wp_src_open(&src, j->path)) {
 		fprintf(stderr, "lilith: wallpaper %s: %s\n", j->path, stbi_failure_reason());
 		return;
 	}
+	w = src.w;
+	h = src.h;
+	n = src.n;
 	in->nw = w;
 	in->nh = h;
 	in->tw = j->tw;
@@ -372,21 +519,36 @@ wp_prepare(WpJob *j)
 		s = (double)WP_MAXSIDE / MAX(w, h);
 	in->w = MAX(1, (int)lround(w * s));
 	in->h = MAX(1, (int)lround(h * s));
-	j->px = wp_resample(src, w, h, n, in->w, in->h);
-
-	if (j->px && in->contain) {
+	if (in->contain) {
 		kb = MAX((double)j->tw / w, (double)j->th / h) / WP_BLUR_DIV
 			* MAX(1.0, wallpaper_mode == 1 ? wallpaper_overscan : 1.0);
 		in->bw = MAX(1, (int)lround(w * MIN(1.0, kb)));
 		in->bh = MAX(1, (int)lround(h * MIN(1.0, kb)));
-		if ((j->blur = wp_resample(src, w, h, n, in->bw, in->bh)))
-			wp_blur(j->blur, in->bw, in->bh);
-		else
-			in->bw = in->bh = 0;
 	}
-	stbi_image_free(src);
+
+	ok = wp_scale_init(&img, w, h, in->w, in->h);
+	if (!ok || (in->contain && !wp_scale_init(&blur, w, h, in->bw, in->bh)))
+		in->bw = in->bh = 0;
+	for (y = 0; ok && y < h; y++) {
+		if (!(row = wp_src_row(&src))) {
+			fprintf(stderr, "lilith: wallpaper %s: corrupt image\n", j->path);
+			ok = 0;
+			corrupt = 1;
+			break;
+		}
+		wp_scale_row(&img, y, row, n);
+		if (in->bw > 0)
+			wp_scale_row(&blur, y, row, n);
+	}
+	wp_src_close(&src);
+	j->px = wp_scale_finish(&img, ok);
+	if (in->bw > 0 && (j->blur = wp_scale_finish(&blur, j->px != NULL)))
+		wp_blur(j->blur, in->bw, in->bh);
+	else
+		in->bw = in->bh = 0;
 	if (!j->px) {
-		fprintf(stderr, "lilith: wallpaper %s: out of memory\n", j->path);
+		if (!corrupt)
+			fprintf(stderr, "lilith: wallpaper %s: out of memory\n", j->path);
 		return;
 	}
 
