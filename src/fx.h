@@ -124,13 +124,42 @@ fx_rim_no_input(struct wlr_scene_buffer *buf, double *sx, double *sy)
 }
 
 static void
+fx_rim_corner(Client *c, int i, int gw, int gh, int ob, int ringradius)
+{
+	float a = (float)(MIN(1.0, windowrim) * (i ? windowrim_back : 1.0));
+	const float col[4] = { a, a, a, a };
+	int x = i ? gw - ringradius : 0, y = i ? gh - ringradius : 0;
+	struct clipped_region hole = {
+		.area = { ob - x, ob - y, MAX(0, gw - 2 * ob), MAX(0, gh - 2 * ob) },
+		.corner_radius = MAX(0, ringradius - ob),
+		.corners = CORNER_LOCATION_ALL,
+	};
+
+	if (!c->rimcorner[i]) {
+		c->rimcorner[i] = wlr_scene_rect_create(c->scene, 0, 0, col);
+		if (!c->rimcorner[i])
+			return;
+		c->rimcorner[i]->node.data = c;
+		c->rimcorner[i]->accepts_input = false;
+		wlr_scene_node_place_below(&c->rimcorner[i]->node, &c->scene_surface->node);
+	}
+	wlr_scene_rect_set_size(c->rimcorner[i], ringradius, ringradius);
+	wlr_scene_rect_set_color(c->rimcorner[i], col);
+	wlr_scene_rect_set_corner_radius(c->rimcorner[i], ringradius,
+			i ? CORNER_LOCATION_BOTTOM_RIGHT : CORNER_LOCATION_TOP_LEFT);
+	wlr_scene_rect_set_clipped_region(c->rimcorner[i], hole);
+	wlr_scene_node_set_position(&c->rimcorner[i]->node, x, y);
+	wlr_scene_node_set_enabled(&c->rimcorner[i]->node, 1);
+}
+
+static void
 fx_client_rim(Client *c, int gw, int gh, int ob, int ringradius, int on)
 {
 	static const enum wl_output_transform turn[4] = {
 		WL_OUTPUT_TRANSFORM_NORMAL, WL_OUTPUT_TRANSFORM_FLIPPED_90,
 		WL_OUTPUT_TRANSFORM_FLIPPED, WL_OUTPUT_TRANSFORM_270,
 	};
-	int i, inset = ringradius / 2;
+	int i, inset = ringradius;
 	int len[4], x[4], y[4], w[4], h[4];
 
 	if (!fx_rim_ramp)
@@ -139,7 +168,16 @@ fx_client_rim(Client *c, int gw, int gh, int ob, int ringradius, int on)
 		for (i = 0; i < 4; i++)
 			if (c->rim[i])
 				wlr_scene_node_set_enabled(&c->rim[i]->node, 0);
+		for (i = 0; i < 2; i++)
+			if (c->rimcorner[i])
+				wlr_scene_node_set_enabled(&c->rimcorner[i]->node, 0);
 		return;
+	}
+	for (i = 0; i < 2; i++) {
+		if (ringradius > ob)
+			fx_rim_corner(c, i, gw, gh, ob, ringradius);
+		else if (c->rimcorner[i])
+			wlr_scene_node_set_enabled(&c->rimcorner[i]->node, 0);
 	}
 	len[0] = len[2] = MAX(1, (int)lround((gw - 2 * inset) * windowrim_reach));
 	len[1] = len[3] = MAX(1, (int)lround((gh - 2 * inset) * windowrim_reach));
@@ -362,12 +400,12 @@ fx_client_update(Client *c, int gw, int gh, int ob, int ib, double s)
 		wlr_scene_rect_set_size(c->outer_border[0], gw, gh);
 		wlr_scene_node_set_position(&c->outer_border[0]->node, 0, 0);
 		fx_rect_round(c->outer_border[0], d.radius + bw,
-				ob, ob, gw - 2 * ob, gh - 2 * ob, d.radius + ib);
+				ob, ob, gw - 2 * ob, gh - 2 * ob, d.radius + ib + 1);
 		wlr_scene_rect_set_size(c->inner_border[0],
 				MAX(0, gw - 2 * ob), MAX(0, gh - 2 * ob));
 		wlr_scene_node_set_position(&c->inner_border[0]->node, ob, ob);
 		fx_rect_round(c->inner_border[0], d.radius + ib,
-				ib, ib, gw - 2 * bw, gh - 2 * bw, d.radius);
+				ib, ib, gw - 2 * bw, gh - 2 * bw, d.radius + 1);
 		wlr_scene_node_set_enabled(&c->outer_border[0]->node, ob > 0);
 		wlr_scene_node_set_enabled(&c->inner_border[0]->node, ib > 0);
 		for (i = 1; i < 4; i++) {
@@ -425,3 +463,4 @@ fx_client_update(Client *c, int gw, int gh, int ob, int ib, double s)
 buffers:
 	wlr_scene_node_for_each_buffer(&c->scene_surface->node, fx_client_buffer, &d);
 }
+
