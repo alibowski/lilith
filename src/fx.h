@@ -59,6 +59,9 @@
 #endif
 
 static const char *const fx_blur_namespaces[] = blur_layer_namespaces;
+static int live_radius = windowradius;
+static unsigned int live_outerpx = outerborderpx;
+static uint32_t live_shadow = windowshadow ? windowshadow_color : windowshadow_color & ~0xffu;
 static struct wlr_scene_tree *fx_blur_layer;
 
 typedef struct {
@@ -393,8 +396,8 @@ fx_client_update(Client *c, int gw, int gh, int ob, int ib, double s)
 	if (!c->outer_border[0])
 		return;
 
-	if (windowradius > 0 && !square)
-		d.radius = MAX(1, (int)lround(windowradius * s));
+	if (live_radius > 0 && !square)
+		d.radius = MAX(1, (int)lround(live_radius * s));
 
 	if (d.radius) {
 		wlr_scene_rect_set_size(c->outer_border[0], gw, gh);
@@ -424,12 +427,12 @@ fx_client_update(Client *c, int gw, int gh, int ob, int ib, double s)
 
 	fx_client_rim(c, gw, gh, ob, d.radius ? d.radius + bw : 0, !square);
 
-	if (windowshadow && !square) {
+	if ((live_shadow & 0xff) && !square) {
 		float sigma = (float)(windowshadow_blur * s);
 		int pad = (int)ceilf(sigma);
 		int ox = (int)lround(windowshadow_offset_x * s);
 		int oy = (int)lround(windowshadow_offset_y * s);
-		uint32_t hex = windowshadow_color;
+		uint32_t hex = live_shadow;
 		float a = (float)(hex & 0xff) / 255.0f;
 		float col[4] = {
 			(float)((hex >> 24) & 0xff) / 255.0f * a,
@@ -464,3 +467,33 @@ buffers:
 	wlr_scene_node_for_each_buffer(&c->scene_surface->node, fx_client_buffer, &d);
 }
 
+static void
+fx_set_appearance(int radius, int outerpx, double shadow_alpha)
+{
+	Client *c;
+	Monitor *m;
+	struct wlr_box geo;
+	int d;
+
+	live_radius = MAX(0, radius);
+	live_outerpx = (unsigned int)MAX(0, outerpx);
+	live_shadow = (live_shadow & ~0xffu)
+		| (uint32_t)lround(255.0 * MAX(0.0, MIN(1.0, shadow_alpha)));
+	wl_list_for_each(c, &clients, link) {
+		if (client_is_unmanaged(c) || c->isfullscreen)
+			continue;
+		d = (int)live_outerpx - (int)c->obw;
+		c->obw = live_outerpx;
+		c->bw = c->ibw + c->obw;
+		if (!d || !c->mon || !client_surface(c)->mapped)
+			continue;
+		geo = c->geom;
+		geo.x -= d;
+		geo.y -= d;
+		geo.width += 2 * d;
+		geo.height += 2 * d;
+		resize(c, geo, 0);
+	}
+	wl_list_for_each(m, &mons, link)
+		arrange(m);
+}

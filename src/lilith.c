@@ -1817,7 +1817,7 @@ createnotify(struct wl_listener *listener, void *data)
 	c->surface.xdg = toplevel->base;
 
 	c->ibw = innerborderpx;
-	c->obw = outerborderpx;
+	c->obw = live_outerpx;
 	c->bw = c->ibw + c->obw;
 
 	LISTEN(&toplevel->base->surface->events.commit, &c->commit, commitnotify);
@@ -4182,9 +4182,9 @@ setfullscreen(Client *c, int fullscreen)
 	if (!was != !fullscreen)
 		geoanim_begin(c);
 
-		c->bw = fullscreen ? 0 : (innerborderpx + outerborderpx);
+		c->bw = fullscreen ? 0 : (innerborderpx + live_outerpx);
 		c->ibw = fullscreen ? 0 : innerborderpx;
-		c->obw = fullscreen ? 0 : outerborderpx;
+		c->obw = fullscreen ? 0 : live_outerpx;
 
 	client_set_fullscreen(c, fullscreen);
 	zoom_notify_client(c);
@@ -5060,15 +5060,15 @@ togglefakefullscreen(const Arg *arg)
 		if (!c->isfloating)
 			setfloating(c, 1);
 
-		c->bw = innerborderpx + outerborderpx;
+		c->bw = innerborderpx + live_outerpx;
 		c->ibw = innerborderpx;
-		c->obw = outerborderpx;
+		c->obw = live_outerpx;
 		resize(c, c->mon->m, 0);
 	} else {
 		c->isfakefullscreen = 0;
-		c->bw = innerborderpx + outerborderpx;
+		c->bw = innerborderpx + live_outerpx;
 		c->ibw = innerborderpx;
-		c->obw = outerborderpx;
+		c->obw = live_outerpx;
 		resize(c, c->prev, 0);
 	}
 	arrange(c->mon);
@@ -5652,7 +5652,7 @@ createnotifyx11(struct wl_listener *listener, void *data)
 	c->surface.xwayland = xsurface;
 	c->type = X11;
 	c->ibw = client_is_unmanaged(c) ? 0 : innerborderpx;
-	c->obw = client_is_unmanaged(c) ? 0 : outerborderpx;
+	c->obw = client_is_unmanaged(c) ? 0 : live_outerpx;
 	c->bw = c->ibw + c->obw;
 
 	LISTEN(&xsurface->events.associate, &c->associate, associatex11);

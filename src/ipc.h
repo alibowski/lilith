@@ -109,6 +109,27 @@ ipc_run(char *line)
 		ipc_focus(id);
 		return;
 	}
+	if (!strcmp(cmd, "appearance")) {
+		int radius = live_radius, outerpx = (int)live_outerpx;
+		double shadow = (live_shadow & 0xff) / 255.0, v;
+		char *key = num, *val;
+		for (; key && (val = strtok_r(NULL, " \t\r", &save));
+				key = strtok_r(NULL, " \t\r", &save)) {
+			v = strtod(val, &end);
+			if (*end || v < 0 || v > 1000)
+				return;
+			if (!strcmp(key, "radius"))
+				radius = (int)lround(v);
+			else if (!strcmp(key, "border"))
+				outerpx = (int)lround(v);
+			else if (!strcmp(key, "shadow"))
+				shadow = v;
+			else
+				return;
+		}
+		fx_set_appearance(radius, outerpx, shadow);
+		return;
+	}
 	if (!strcmp(cmd, "minimize") || !strcmp(cmd, "restore")) {
 		unsigned long id = 0;
 		Client *c = NULL;
