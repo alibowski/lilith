@@ -473,15 +473,23 @@ fx_set_appearance(int radius, int outerpx, double shadow_alpha)
 	Client *c;
 	Monitor *m;
 	struct wlr_box geo;
-	int d;
+	int d, was = (int)live_outerpx;
 
 	live_radius = MAX(0, radius);
 	live_outerpx = (unsigned int)MAX(0, outerpx);
 	live_shadow = (live_shadow & ~0xffu)
 		| (uint32_t)lround(255.0 * MAX(0.0, MIN(1.0, shadow_alpha)));
 	wl_list_for_each(c, &clients, link) {
-		if (client_is_unmanaged(c) || c->isfullscreen)
+		if (client_is_unmanaged(c))
 			continue;
+		if (c->isfullscreen) {
+			d = (int)live_outerpx - was;
+			c->prev.x -= d;
+			c->prev.y -= d;
+			c->prev.width += 2 * d;
+			c->prev.height += 2 * d;
+			continue;
+		}
 		d = (int)live_outerpx - (int)c->obw;
 		c->obw = live_outerpx;
 		c->bw = c->ibw + c->obw;
