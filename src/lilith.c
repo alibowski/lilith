@@ -490,6 +490,7 @@ static void fillmax_toggle(Client *c);
 static int fillmax_active(Client *c);
 static void fillmax_clear(Client *c);
 static void push_release(Client *c);
+static void push_resolve(Client *src);
 static int fillmax_member(Client *o, Monitor *m);
 static void togglefakefullscreen(const Arg *arg);
 static void snaptoposition(const Arg *arg);
@@ -889,6 +890,7 @@ placecentered(Client *c)
 	offscreen = placefree(c, m, &geo, s);
 	c->isfloating = 1;
 	resize(c, geo, 0);
+	push_resolve(c);
 	if (offscreen)
 		glidetoclient(m, c);
 }
@@ -1288,6 +1290,8 @@ buttonpress(struct wl_listener *listener, void *data)
 			setmon(grabc, selmon, 0);
 			if (inertia_go)
 				inertia_release(grabc);
+			if (grabc && !grabc->inertia)
+				push_resolve(grabc);
 			grabc = NULL;
 			return;
 		}
@@ -4952,6 +4956,54 @@ push_release(Client *c)
 	}
 }
 
+void
+push_resolve(Client *src)
+{
+	enum { MAXQ = 64 };
+	Client *q[MAXQ], *a, *o;
+	Monitor *m = src->mon;
+	struct wlr_box to;
+	int head = 0, tail = 0, moves = 0, gap = 2 * WINDOW_GAP;
+	long r, l, d, u, best;
+
+	if (!m || src->isfullscreen || client_is_unmanaged(src)
+			|| !client_surface(src) || !client_surface(src)->mapped)
+		return;
+	q[tail++] = src;
+	while (head < tail && moves < MAXQ) {
+		a = q[head++];
+		wl_list_for_each(o, &clients, link) {
+			if (o == a || o == src || o->fillmax || o->minimized || !fillmax_member(o, m)
+					|| o->geom.x >= a->geom.x + a->geom.width + gap
+					|| o->geom.x + o->geom.width <= a->geom.x - gap
+					|| o->geom.y >= a->geom.y + a->geom.height + gap
+					|| o->geom.y + o->geom.height <= a->geom.y - gap)
+				continue;
+			r = a->geom.x + a->geom.width + gap - o->geom.x;
+			l = o->geom.x + o->geom.width - (a->geom.x - gap);
+			d = a->geom.y + a->geom.height + gap - o->geom.y;
+			u = o->geom.y + o->geom.height - (a->geom.y - gap);
+			best = MIN(MIN(r, l), MIN(d, u));
+			to = o->geom;
+			if (best == r)
+				to.x += (int)r;
+			else if (best == l)
+				to.x -= (int)l;
+			else if (best == d)
+				to.y += (int)d;
+			else
+				to.y -= (int)u;
+			o->pushed_by = NULL;
+			geoanim_begin(o);
+			resize(o, to, 0);
+			if (++moves >= MAXQ)
+				break;
+			if (tail < MAXQ)
+				q[tail++] = o;
+		}
+	}
+}
+
 static void
 push_away(Client *c, int L, int T, int R, int B, int t)
 {
@@ -6275,6 +6327,8 @@ inertia_step(Monitor *m)
 			c->inertia = 0;
 		if (mx || my)
 			canvas_move_window(c, c->geom.x + mx, c->geom.y + my);
+		if (!c->inertia)
+			push_resolve(c);
 		if (c->inertia)
 			active = 1;
 	}
