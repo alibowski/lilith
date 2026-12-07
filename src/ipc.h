@@ -93,6 +93,7 @@ ipc_run(char *line)
 		{ "homecanvas",       homecanvas,       0 },
 		{ "togglebar",        togglebar,        0 },
 		{ "togglefullscreen", togglefullscreen, 0 },
+		{ "togglemaximize", togglemaximize, 0 },
 	};
 	char *cmd, *num, *end, *save = NULL;
 	Arg arg = {0};

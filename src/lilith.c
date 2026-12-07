@@ -482,6 +482,8 @@ static void tag(const Arg *arg);
 static void tagmon(const Arg *arg);
 static void togglefullscreen(const Arg *arg);
 static void togglefillmax(const Arg *arg);
+static void togglemaximize(const Arg *arg);
+static void maximize_toggle(Client *c);
 static void fillmax_toggle(Client *c);
 static int fillmax_active(Client *c);
 static void fillmax_clear(Client *c);
@@ -3590,7 +3592,7 @@ maximizenotify(struct wl_listener *listener, void *data)
 	if (client_is_x11(c)) {
 		if (c->mon && client_surface(c) && client_surface(c)->mapped
 				&& !c->isfullscreen)
-			fillmax_toggle(c);
+			maximize_toggle(c);
 		return;
 	}
 #endif
@@ -3602,7 +3604,7 @@ maximizenotify(struct wl_listener *listener, void *data)
 		return;
 	}
 	if (want != fillmax_active(c))
-		fillmax_toggle(c);
+		maximize_toggle(c);
 	else if (!want && c->fillmax)
 		fillmax_clear(c);
 	else
@@ -4985,26 +4987,78 @@ fillmax_place(Client *o, struct wlr_box geo, int t)
 	fillmax_set_state(o, 1);
 }
 
+static int
+fillmax_bounds(Monitor *m, int *L, int *T, int *R, int *B)
+{
+	double s = fabs(m->zoom_scale) > 1e-9 ? m->zoom_scale : 1.0;
+	double px = m->zoom_pan_x, py = m->zoom_pan_y;
+	int g = (int)lround(WINDOW_GAP / s), bt, bb;
+
+	*L = (int)ceil((m->w.x - px) / s) + g;
+	*T = (int)ceil((m->w.y - py) / s) + g;
+	*R = (int)floor((m->w.x + m->w.width - px) / s) - g;
+	*B = (int)floor((m->w.y + m->w.height - py) / s) - g;
+	if (m->bar_vis && m->bar_float && m->bar_above && m->bar_area.width > 0) {
+		bt = (int)floor((m->bar_area.y - py) / s);
+		bb = (int)ceil((m->bar_area.y + m->bar_area.height - py) / s);
+		if (bt + bb < *T + *B)
+			*T = MAX(*T, bb + g);
+		else
+			*B = MIN(*B, bt - g);
+	}
+	return g;
+}
+
+static void
+fillmax_unplace(Client *o, int t)
+{
+	Monitor *m = o->mon;
+	int minsz = 1 + 2 * (int)o->bw;
+	struct wlr_box geo = o->fill_prev;
+
+	geo.x += m->canvas[t].cx;
+	geo.y += m->canvas[t].cy;
+	geo.width  = MAX(minsz, geo.width);
+	geo.height = MAX(minsz, geo.height);
+	fillmax_clear(o);
+	geoanim_begin(o);
+	resize(o, geo, 0);
+}
+
+void
+maximize_toggle(Client *c)
+{
+	Monitor *m = c->mon;
+	int t, L, T, R, B;
+
+	if (!m || c->isfullscreen || !client_surface(c) || !client_surface(c)->mapped)
+		return;
+	t = getcurrenttag(m);
+	if (fillmax_active(c)) {
+		fillmax_unplace(c, t);
+		return;
+	}
+	fillmax_bounds(m, &L, &T, &R, &B);
+	fillmax_place(c, (struct wlr_box){ L, T, R - L, B - T }, t);
+	focusclient(c, 1);
+}
+
+void
+togglemaximize(const Arg *arg)
+{
+	Client *c = focustop(selmon);
+	if (c)
+		maximize_toggle(c);
+}
+
 static void
 fillmax_restore(Monitor *m, int t)
 {
-	struct wlr_box geo;
 	Client *o;
-	int minsz;
 
-	wl_list_for_each(o, &clients, link) {
-		if (!o->fillmax || !fillmax_member(o, m))
-			continue;
-		minsz = 1 + 2 * (int)o->bw;
-		geo = o->fill_prev;
-		geo.x += m->canvas[t].cx;
-		geo.y += m->canvas[t].cy;
-		geo.width  = MAX(minsz, geo.width);
-		geo.height = MAX(minsz, geo.height);
-		fillmax_clear(o);
-		geoanim_begin(o);
-		resize(o, geo, 0);
-	}
+	wl_list_for_each(o, &clients, link)
+		if (o->fillmax && fillmax_member(o, m))
+			fillmax_unplace(o, t);
 }
 
 void
@@ -5013,9 +5067,8 @@ fillmax_toggle(Client *c)
 	enum { MAXTILE = 64 };
 	Client *v[MAXTILE], *o;
 	Monitor *m = c->mon;
-	double s, px, py;
-	int t, g = WINDOW_GAP, n = 0, cols, col, row, rows, first, extra;
-	int L, T, R, B, bt, bb;
+	int t, g, n = 0, cols, col, row, rows, first, extra;
+	int L, T, R, B;
 
 	if (!m || c->isfullscreen || !client_surface(c) || !client_surface(c)->mapped)
 		return;
@@ -5026,22 +5079,7 @@ fillmax_toggle(Client *c)
 		return;
 	}
 
-	s = fabs(m->zoom_scale) > 1e-9 ? m->zoom_scale : 1.0;
-	px = m->zoom_pan_x;
-	py = m->zoom_pan_y;
-	g = (int)lround(g / s);
-	L = (int)ceil((m->w.x - px) / s) + g;
-	T = (int)ceil((m->w.y - py) / s) + g;
-	R = (int)floor((m->w.x + m->w.width - px) / s) - g;
-	B = (int)floor((m->w.y + m->w.height - py) / s) - g;
-	if (m->bar_vis && m->bar_float && m->bar_above && m->bar_area.width > 0) {
-		bt = (int)floor((m->bar_area.y - py) / s);
-		bb = (int)ceil((m->bar_area.y + m->bar_area.height - py) / s);
-		if (bt + bb < T + B)
-			T = MAX(T, bb + g);
-		else
-			B = MIN(B, bt - g);
-	}
+	g = fillmax_bounds(m, &L, &T, &R, &B);
 
 	wl_list_for_each(o, &clients, link)
 		if (n < MAXTILE && fillmax_member(o, m) && (o == c

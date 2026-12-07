@@ -357,7 +357,7 @@ winctl_press(uint32_t button, uint32_t mods)
 		if (c->isfullscreen || button == BTN_RIGHT || (mods & WLR_MODIFIER_SHIFT))
 			setfullscreen(c, !c->isfullscreen);
 		else
-			fillmax_toggle(c);
+			maximize_toggle(c);
 		if (winctl_hover == c)
 			winctl_look(c, WinctlMax);
 		break;
