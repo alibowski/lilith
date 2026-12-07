@@ -148,6 +148,12 @@ ipc_run(char *line)
 		resize(c, geo, 0);
 		return;
 	}
+	if (!strcmp(cmd, "zoom")) {
+		if (!num || !(arg.f = strtof(num, &end)) || *end)
+			return;
+		zoom(&arg);
+		return;
+	}
 	if (!strcmp(cmd, "minimize") || !strcmp(cmd, "restore")) {
 		unsigned long id = 0;
 		Client *c = NULL;
