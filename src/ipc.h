@@ -109,6 +109,24 @@ ipc_run(char *line)
 		ipc_focus(id);
 		return;
 	}
+	if (!strcmp(cmd, "place")) {
+		char *xs = strtok_r(NULL, " \t\r", &save), *ys = strtok_r(NULL, " \t\r", &save);
+		unsigned long id;
+		Client *c;
+		struct wlr_box geo;
+		if (!num || !xs || !ys || !(id = strtoul(num, &end, 10)) || *end || !(c = ipc_client(id)))
+			return;
+		geo = c->geom;
+		geo.x = (int)strtol(xs, &end, 10);
+		if (*end)
+			return;
+		geo.y = (int)strtol(ys, &end, 10);
+		if (*end)
+			return;
+		c->isfloating = 1;
+		resize(c, geo, 0);
+		return;
+	}
 	if (!strcmp(cmd, "minimize") || !strcmp(cmd, "restore")) {
 		unsigned long id = 0;
 		Client *c = NULL;
