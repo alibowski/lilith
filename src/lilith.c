@@ -2407,17 +2407,34 @@ fullscreennotify(struct wl_listener *listener, void *data)
 	setfullscreen(c, client_wants_fullscreen(c));
 }
 
+static void
+gl_shader_cache(int on)
+{
+	static int user = -1;
+
+	if (user < 0)
+		user = getenv("__GL_SHADER_DISK_CACHE") != NULL;
+	if (user)
+		return;
+	if (on)
+		unsetenv("__GL_SHADER_DISK_CACHE");
+	else
+		setenv("__GL_SHADER_DISK_CACHE", "0", 1);
+}
+
 void
 gpureset(struct wl_listener *listener, void *data)
 {
 	struct wlr_renderer *old_drw = drw;
 	struct wlr_allocator *old_alloc = alloc;
 	struct Monitor *m;
+	gl_shader_cache(0);
 	if (!(drw = fx_renderer_create(backend)))
 		die("couldn't recreate renderer");
 
 	if (!(alloc = wlr_allocator_autocreate(backend, drw)))
 		die("couldn't recreate allocator");
+	gl_shader_cache(1);
 
 	wl_list_remove(&gpu_reset.link);
 	wl_signal_add(&drw->events.lost, &gpu_reset);
@@ -4382,6 +4399,7 @@ setup(void)
 	dpy = wl_display_create();
 	event_loop = wl_display_get_event_loop(dpy);
 
+	gl_shader_cache(0);
 	if (!(backend = wlr_backend_autocreate(event_loop, &session)))
 		die("couldn't create backend");
 
@@ -4413,6 +4431,7 @@ setup(void)
 
 	if (!(alloc = wlr_allocator_autocreate(backend, drw)))
 		die("couldn't create allocator");
+	gl_shader_cache(1);
 
 	wallpaper_init();
 
