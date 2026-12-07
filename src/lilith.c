@@ -113,7 +113,7 @@ typedef struct {
 } Button;
 
 typedef struct Monitor Monitor;
-typedef struct {
+typedef struct Client {
 	unsigned int type;
 
 	Monitor *mon;
@@ -172,6 +172,8 @@ typedef struct {
 	struct wlr_scene_tree *open_tree;
 	int fillmax;
 	struct wlr_box fill_prev, fill_geom;
+	struct Client *pushed_by;
+	struct wlr_box push_prev, push_geom;
 	unsigned int id;
 	int geoanim;
 	int ga_bwp;
@@ -487,6 +489,8 @@ static void maximize_toggle(Client *c);
 static void fillmax_toggle(Client *c);
 static int fillmax_active(Client *c);
 static void fillmax_clear(Client *c);
+static void push_release(Client *c);
+static int fillmax_member(Client *o, Monitor *m);
 static void togglefakefullscreen(const Arg *arg);
 static void snaptoposition(const Arg *arg);
 static void toggletag(const Arg *arg);
@@ -4918,6 +4922,63 @@ fillmax_clear(Client *c)
 		return;
 	c->fillmax = 0;
 	fillmax_set_state(c, 0);
+	push_release(c);
+}
+
+void
+push_release(Client *c)
+{
+	Client *o;
+	struct wlr_box back;
+	int t;
+
+	wl_list_for_each(o, &clients, link) {
+		if (o->pushed_by != c)
+			continue;
+		o->pushed_by = NULL;
+		if (!o->mon || o->minimized || !client_surface(o) || !client_surface(o)->mapped)
+			continue;
+		t = getcurrenttag(o->mon);
+		if (o->geom.x - o->mon->canvas[t].cx != o->push_geom.x
+				|| o->geom.y - o->mon->canvas[t].cy != o->push_geom.y)
+			continue;
+		back = o->push_prev;
+		back.x += o->mon->canvas[t].cx;
+		back.y += o->mon->canvas[t].cy;
+		back.width = o->geom.width;
+		back.height = o->geom.height;
+		geoanim_begin(o);
+		resize(o, back, 0);
+	}
+}
+
+static void
+push_away(Client *c, int L, int T, int R, int B, int t)
+{
+	Monitor *m = c->mon;
+	Client *o;
+	struct wlr_box to;
+	int mid = (L + R) / 2, gap = 2 * WINDOW_GAP;
+
+	wl_list_for_each(o, &clients, link) {
+		if (o == c || o->pushed_by || !fillmax_member(o, m) || o->minimized
+				|| o->geom.x >= R || o->geom.x + o->geom.width <= L
+				|| o->geom.y >= B || o->geom.y + o->geom.height <= T)
+			continue;
+		if (o->fillmax)
+			fillmax_clear(o);
+		to = o->geom;
+		to.x = o->geom.x + o->geom.width / 2 < mid ? L - o->geom.width - gap : R + gap;
+		o->push_prev = o->geom;
+		o->push_prev.x -= m->canvas[t].cx;
+		o->push_prev.y -= m->canvas[t].cy;
+		geoanim_begin(o);
+		resize(o, to, 0);
+		o->push_geom = o->geom;
+		o->push_geom.x -= m->canvas[t].cx;
+		o->push_geom.y -= m->canvas[t].cy;
+		o->pushed_by = c;
+	}
 }
 
 int
@@ -5040,6 +5101,7 @@ maximize_toggle(Client *c)
 	}
 	fillmax_bounds(m, &L, &T, &R, &B);
 	fillmax_place(c, (struct wlr_box){ L, T, R - L, B - T }, t);
+	push_away(c, L, T, R, B, t);
 	focusclient(c, 1);
 }
 
@@ -5358,6 +5420,8 @@ unmapnotify(struct wl_listener *listener, void *data)
 
 	openanim_abort(c);
 	closeanim_start(c);
+	push_release(c);
+	c->pushed_by = NULL;
 
 	if (client_is_unmanaged(c)) {
 		if (c == exclusive_focus) {
