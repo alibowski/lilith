@@ -152,11 +152,13 @@ winctl_no_input(struct wlr_scene_buffer *buf, double *sx, double *sy)
 static int
 winctl_eligible(Client *c)
 {
-	if (!wincontrols || locked || !c || !c->mon || !c->scene || c->isfullscreen
+	if (!wincontrols || locked || !c || !c->mon || !c->scene
 			|| c->minimized || c->opening || client_is_unmanaged(c)
 			|| !client_surface(c)->mapped || !c->scene->node.enabled
 			|| c->vis.width <= 0)
 		return 0;
+	if (c->isfullscreen)
+		return 1;
 #ifdef XWAYLAND
 	if (client_is_x11(c))
 		return 1;
@@ -165,13 +167,18 @@ winctl_eligible(Client *c)
 			== WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
 }
 
+static double
+winctl_scale(Client *c)
+{
+	return c->mon && !c->isfullscreen ? MAX(c->mon->zoom_scale, 0.6) : 1.0;
+}
+
 static int
 winctl_box(Client *c, struct wlr_box *b)
 {
-	double s = c->mon ? c->mon->zoom_scale : 1.0;
+	double s = winctl_scale(c);
 	int margin;
 
-	s = MAX(s, 0.6);
 	b->width = (int)lround(WINCTL_W * s);
 	b->height = (int)lround(WINCTL_H * s);
 	margin = (int)lround(WINCTL_MARGIN * s) + c->ga_bwp;
@@ -188,7 +195,7 @@ winctl_hit(Client *c, double x, double y)
 	double u, k;
 	int i;
 
-	if (!c || !c->ctl || !c->ctl_on || c->isfullscreen || !winctl_box(c, &b)
+	if (!c || !c->ctl || !c->ctl_on || !winctl_box(c, &b)
 			|| x < b.x || y < b.y || x >= b.x + b.width || y >= b.y + b.height)
 		return WinctlNone;
 	k = (double)WINCTL_W / b.width;
@@ -200,7 +207,7 @@ winctl_hit(Client *c, double x, double y)
 static void
 winctl_look(Client *c, int hot)
 {
-	int v = (fillmax_active(c) ? 1 : 0) * 8 + hot + 1;
+	int v = (fillmax_active(c) || c->isfullscreen ? 1 : 0) * 8 + hot + 1;
 
 	if (c->ctl && v != c->ctl_variant) {
 		c->ctl_variant = v;
@@ -216,13 +223,7 @@ winctl_place(Client *c)
 
 	if (!c->ctl)
 		return;
-	ok = !c->isfullscreen && winctl_box(c, &b);
-	if (!ok && c->isfullscreen) {
-		c->ctl_on = 0;
-		c->ctl_a = 0.0;
-		if (winctl_hover == c)
-			winctl_hover = NULL;
-	}
+	ok = winctl_box(c, &b);
 	wlr_scene_node_set_enabled(&c->ctl->node, ok && c->ctl_a > 0.0);
 	if (!ok)
 		return;
@@ -316,7 +317,7 @@ winctl_motion(Client *c, double x, double y)
 	double s;
 
 	if (winctl_eligible(c) && winctl_box(c, &b)) {
-		s = MAX(c->mon->zoom_scale, 0.6);
+		s = winctl_scale(c);
 		if (x >= c->vis.x && x < c->vis.x + c->vis.width && y >= c->vis.y
 				&& y < c->vis.y + MAX(wincontrols_zone * s,
 					b.y + b.height + WINCTL_MARGIN * s - c->vis.y))
@@ -353,7 +354,7 @@ winctl_press(uint32_t button, uint32_t mods)
 		break;
 	case WinctlMax:
 		focusclient(c, 1);
-		if (button == BTN_RIGHT || (mods & WLR_MODIFIER_SHIFT))
+		if (c->isfullscreen || button == BTN_RIGHT || (mods & WLR_MODIFIER_SHIFT))
 			setfullscreen(c, !c->isfullscreen);
 		else
 			fillmax_toggle(c);
