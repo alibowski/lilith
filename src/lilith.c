@@ -539,6 +539,7 @@ static void pan_anim_cancel(Monitor *m);
 static void pan_anim_step(Monitor *m);
 static void closeanim_start(Client *c);
 static void geoanim_begin(Client *c);
+static double geoanim_ease(Client *c);
 static void geoanim_end(Client *c);
 static void geoanim_step(Monitor *m);
 static void closeanim_step(Monitor *m);
@@ -1522,6 +1523,8 @@ commitnotify(struct wl_listener *listener, void *data)
 
 	if (c->resize && c->resize <= c->surface.xdg->current.configure_serial)
 		c->resize = 0;
+	if (c->geoanim && !c->resize && geoanim_ease(c) >= 1.0)
+		geoanim_end(c);
 
 	if (c->mon && fabs(c->mon->zoom_scale - 1.0) >= 1e-9)
 		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
@@ -2810,7 +2813,8 @@ geoanim_step(Monitor *m)
 		if (!c->geoanim || c->mon != m)
 			continue;
 		if (geoanim_ease(c) >= 1.0) {
-			geoanim_end(c);
+			if (!c->resize)
+				geoanim_end(c);
 			continue;
 		}
 		zoom_update_scene_client(c);
@@ -6798,7 +6802,8 @@ zoom_update_scene_client(Client *c)
 		bw_pos = (int)llround((double)c->bw * s);
 		ib_s   = (int)llround((double)ib * s);
 		ob_s   = (int)llround((double)ob * s);
-		if (fabs(s - 1.0) >= 1e-9 && zoom_native_size(c, client_surface(c), &nw, &nh)) {
+		if (fabs(s - 1.0) >= 1e-9 && !c->geoanim
+				&& zoom_native_size(c, client_surface(c), &nw, &nh)) {
 			gw = nw + 2 * bw_pos;
 			gh = nh + 2 * bw_pos;
 		}
@@ -6836,7 +6841,7 @@ zoom_update_scene_client(Client *c)
 	wlr_scene_rect_set_size(c->outer_border[3], ob_s, MAX(0, gh - 2*ob_s));
 	wlr_scene_node_set_position(&c->outer_border[3]->node, MAX(0, gw - ob_s), ob_s);
 
-	if (e < 1.0)
+	if (c->geoanim)
 		wlr_scene_node_for_each_buffer(&c->scene_surface->node, geoanim_scale_buffers, c);
 	else
 		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
