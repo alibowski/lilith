@@ -434,7 +434,7 @@ static void gpureset(struct wl_listener *listener, void *data);
 static void handlesig(int signo);
 static void inputdevice(struct wl_listener *listener, void *data);
 static void updatecapabilities(void);
-static int keybinding(uint32_t mods, xkb_keysym_t sym);
+static int keybinding(uint32_t mods, xkb_keysym_t sym, int repeat);
 static void keypress(struct wl_listener *listener, void *data);
 static void keypressmod(struct wl_listener *listener, void *data);
 static int keyrepeat(void *data);
@@ -2530,16 +2530,25 @@ updatecapabilities(void)
 	wlr_seat_set_capabilities(seat, caps);
 }
 
+static int
+key_repeats(const Key *k)
+{
+	return k->func == zoom || k->func == focusdir || k->func == focusstackcenter
+		|| (k->func == spawn && k->keysym >= 0x1008FF00 && k->keysym <= 0x1008FFFF);
+}
+
 int
-keybinding(uint32_t mods, xkb_keysym_t sym)
+keybinding(uint32_t mods, xkb_keysym_t sym, int repeat)
 {
 	const Key *k;
 	for (k = keys; k < END(keys); k++) {
 		if (CLEANMASK(mods) == CLEANMASK(k->mod)
 				&& xkb_keysym_to_lower(sym) == xkb_keysym_to_lower(k->keysym)
 				&& k->func) {
+			if (repeat && !key_repeats(k))
+				return 0;
 			k->func(&k->arg);
-			return 1;
+			return key_repeats(k) ? 2 : 1;
 		}
 	}
 	return 0;
@@ -2581,17 +2590,20 @@ keypress(struct wl_listener *listener, void *data)
 				nsyms = n;
 			}
 
-	int handled = 0;
+	int handled = 0, repeats = 0, r;
 	uint32_t mods = wlr_keyboard_get_modifiers(&group->wlr_group->keyboard);
 
 	wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
 
 	if (!locked && event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
-		for (i = 0; i < nsyms; i++)
-			handled = keybinding(mods, syms[i]) || handled;
+		for (i = 0; i < nsyms; i++) {
+			r = keybinding(mods, syms[i], 0);
+			handled = handled || r;
+			repeats = repeats || r == 2;
+		}
 	}
 
-	if (handled && group->wlr_group->keyboard.repeat_info.delay > 0) {
+	if (repeats && group->wlr_group->keyboard.repeat_info.delay > 0) {
 		group->mods = mods;
 		group->keysyms = syms;
 		group->nsyms = nsyms;
@@ -2633,7 +2645,7 @@ keyrepeat(void *data)
 			1000 / group->wlr_group->keyboard.repeat_info.rate);
 
 	for (i = 0; i < group->nsyms; i++)
-		keybinding(group->mods, group->keysyms[i]);
+		keybinding(group->mods, group->keysyms[i], 1);
 
 	return 0;
 }
