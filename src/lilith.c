@@ -4932,132 +4932,136 @@ fillmax_active(Client *c)
 		&& c->geom.height == c->fill_geom.height;
 }
 
-static struct wlr_box
-fillmax_compute(Client *c, struct wlr_box w, int bl, int bt, int br, int bb, int g,
-		const struct wlr_box *extra)
+static int
+fillmax_member(Client *o, Monitor *m)
 {
-	enum { MAXOBS = 256 };
-	struct wlr_box obs[MAXOBS];
-	int xl[MAXOBS + 2], xr[MAXOBS + 2];
-	int n = 0, nl = 0, nr = 0, i, j, k;
-	int wl = w.x, wt = w.y, wr = w.x + w.width, wb = w.y + w.height;
-	long best = -1;
-	struct wlr_box res = w;
+	return VISIBLEON(o, m) && !o->isfullscreen && !client_is_unmanaged(o)
+		&& client_surface(o) && client_surface(o)->mapped;
+}
+
+static int
+fillmax_before(Client *a, Client *b, int by_y)
+{
+	int ax = a->geom.x + a->geom.width / 2, ay = a->geom.y + a->geom.height / 2;
+	int bx = b->geom.x + b->geom.width / 2, by = b->geom.y + b->geom.height / 2;
+
+	return by_y ? (ay != by ? ay < by : ax < bx) : (ax != bx ? ax < bx : ay < by);
+}
+
+static void
+fillmax_sort(Client **v, int n, int by_y)
+{
+	int i, j;
+	Client *t;
+
+	for (i = 1; i < n; i++)
+		for (j = i; j > 0 && fillmax_before(v[j], v[j - 1], by_y); j--) {
+			t = v[j];
+			v[j] = v[j - 1];
+			v[j - 1] = t;
+		}
+}
+
+static void
+fillmax_place(Client *o, struct wlr_box geo, int t)
+{
+	Monitor *m = o->mon;
+	int minsz = 1 + 2 * (int)o->bw;
+
+	if (!o->fillmax) {
+		o->fill_prev = o->geom;
+		o->fill_prev.x -= m->canvas[t].cx;
+		o->fill_prev.y -= m->canvas[t].cy;
+	}
+	geo.width  = MAX(minsz, geo.width);
+	geo.height = MAX(minsz, geo.height);
+	o->fillmax = 0;
+	geoanim_begin(o);
+	resize(o, geo, 0);
+	o->fill_geom = o->geom;
+	o->fill_geom.x -= m->canvas[t].cx;
+	o->fill_geom.y -= m->canvas[t].cy;
+	o->fillmax = 1;
+	fillmax_set_state(o, 1);
+}
+
+static void
+fillmax_restore(Monitor *m, int t)
+{
+	struct wlr_box geo;
 	Client *o;
+	int minsz;
 
 	wl_list_for_each(o, &clients, link) {
-		struct wlr_box b = o->geom;
-		if (o == c || !VISIBLEON(o, c->mon) || o->isfullscreen
-				|| !client_surface(o) || !client_surface(o)->mapped)
+		if (!o->fillmax || !fillmax_member(o, m))
 			continue;
-		if (b.x < wr && b.x + b.width > wl && b.y < wb && b.y + b.height > wt)
-			continue;
-		if (n < MAXOBS - 1)
-			obs[n++] = b;
+		minsz = 1 + 2 * (int)o->bw;
+		geo = o->fill_prev;
+		geo.x += m->canvas[t].cx;
+		geo.y += m->canvas[t].cy;
+		geo.width  = MAX(minsz, geo.width);
+		geo.height = MAX(minsz, geo.height);
+		fillmax_clear(o);
+		geoanim_begin(o);
+		resize(o, geo, 0);
 	}
-	if (extra && !(extra->x < wr && extra->x + extra->width > wl
-			&& extra->y < wb && extra->y + extra->height > wt))
-		obs[n++] = *extra;
-
-	bl = MIN(bl, wl); bt = MIN(bt, wt);
-	br = MAX(br, wr); bb = MAX(bb, wb);
-
-	xl[nl++] = bl; xl[nl++] = wl;
-	xr[nr++] = br; xr[nr++] = wr;
-	for (i = 0; i < n; i++) {
-		int e = obs[i].x + obs[i].width + g, s = obs[i].x - g;
-		if (e > bl && e < wl) xl[nl++] = e;
-		if (s < br && s > wr) xr[nr++] = s;
-	}
-
-	for (i = 0; i < nl; i++) {
-		for (j = 0; j < nr; j++) {
-			int L = xl[i], R = xr[j], T = bt, B = bb, ok = 1;
-			long area;
-			for (k = 0; k < n && ok; k++) {
-				struct wlr_box *b = &obs[k];
-				int ol = b->x, ot = b->y;
-				int or_ = b->x + b->width, ob = b->y + b->height;
-				if (ob <= wt || ot >= wb) {
-					if (ol - g >= R || or_ + g <= L)
-						continue;
-					if (ob <= wt)
-						T = MAX(T, MIN(wt, ob + g));
-					else
-						B = MIN(B, MAX(wb, ot - g));
-				} else if (or_ <= wl) {
-					if (L < MIN(wl, or_ + g))
-						ok = 0;
-				} else {
-					if (R > MAX(wr, ol - g))
-						ok = 0;
-				}
-			}
-			if (!ok)
-				continue;
-			area = (long)(R - L) * (B - T);
-			if (area > best) {
-				best = area;
-				res = (struct wlr_box){ L, T, R - L, B - T };
-			}
-		}
-	}
-	return res;
 }
 
 void
 fillmax_toggle(Client *c)
 {
+	enum { MAXTILE = 64 };
+	Client *v[MAXTILE], *o;
 	Monitor *m = c->mon;
-	struct wlr_box geo, bar, *barp = NULL;
 	double s, px, py;
-	int t, g = WINDOW_GAP, minsz = 1 + 2 * (int)c->bw;
+	int t, g = WINDOW_GAP, n = 0, cols, col, row, rows, first, extra;
+	int L, T, R, B, bt, bb;
 
 	if (!m || c->isfullscreen || !client_surface(c) || !client_surface(c)->mapped)
 		return;
 	t = getcurrenttag(m);
 
 	if (fillmax_active(c)) {
-		geo = c->fill_prev;
-		geo.x += m->canvas[t].cx;
-		geo.y += m->canvas[t].cy;
-		geo.width  = MAX(minsz, geo.width);
-		geo.height = MAX(minsz, geo.height);
-		fillmax_clear(c);
-		geoanim_begin(c);
-		resize(c, geo, 0);
+		fillmax_restore(m, t);
 		return;
 	}
 
 	s = fabs(m->zoom_scale) > 1e-9 ? m->zoom_scale : 1.0;
 	px = m->zoom_pan_x;
 	py = m->zoom_pan_y;
+	g = (int)lround(g / s);
+	L = (int)ceil((m->w.x - px) / s) + g;
+	T = (int)ceil((m->w.y - py) / s) + g;
+	R = (int)floor((m->w.x + m->w.width - px) / s) - g;
+	B = (int)floor((m->w.y + m->w.height - py) / s) - g;
 	if (m->bar_vis && m->bar_float && m->bar_above && m->bar_area.width > 0) {
-		bar.x = (int)floor((m->bar_area.x - px) / s);
-		bar.y = (int)floor((m->bar_area.y - py) / s);
-		bar.width  = (int)ceil(m->bar_area.width / s);
-		bar.height = (int)ceil(m->bar_area.height / s);
-		barp = &bar;
+		bt = (int)floor((m->bar_area.y - py) / s);
+		bb = (int)ceil((m->bar_area.y + m->bar_area.height - py) / s);
+		if (bt + bb < T + B)
+			T = MAX(T, bb + g);
+		else
+			B = MIN(B, bt - g);
 	}
-	geo = fillmax_compute(c, c->geom,
-			(int)ceil((m->w.x - px) / s) + g,
-			(int)ceil((m->w.y - py) / s) + g,
-			(int)floor((m->w.x + m->w.width - px) / s) - g,
-			(int)floor((m->w.y + m->w.height - py) / s) - g, g, barp);
-	geo.width  = MAX(minsz, geo.width);
-	geo.height = MAX(minsz, geo.height);
 
-	c->fill_prev = c->geom;
-	c->fill_prev.x -= m->canvas[t].cx;
-	c->fill_prev.y -= m->canvas[t].cy;
-	c->fillmax = 0;
-	geoanim_begin(c);
-	resize(c, geo, 0);
-	c->fill_geom = c->geom;
-	c->fill_geom.x -= m->canvas[t].cx;
-	c->fill_geom.y -= m->canvas[t].cy;
-	c->fillmax = 1;
-	fillmax_set_state(c, 1);
+	wl_list_for_each(o, &clients, link)
+		if (n < MAXTILE && fillmax_member(o, m) && (o == c
+				|| (o->geom.x < R && o->geom.x + o->geom.width > L
+				&& o->geom.y < B && o->geom.y + o->geom.height > T)))
+			v[n++] = o;
+	if (!n)
+		return;
+	fillmax_sort(v, n, 0);
+	cols = (int)ceil(sqrt(n));
+	extra = n % cols;
+	for (col = 0, first = 0; col < cols; col++, first += rows) {
+		rows = n / cols + (col >= cols - extra);
+		fillmax_sort(v + first, rows, 1);
+		for (row = 0; row < rows; row++) {
+			int x0 = L + col * (R - L + g) / cols, x1 = L + (col + 1) * (R - L + g) / cols - g;
+			int y0 = T + row * (B - T + g) / rows, y1 = T + (row + 1) * (B - T + g) / rows - g;
+			fillmax_place(v[first + row], (struct wlr_box){ x0, y0, x1 - x0, y1 - y0 }, t);
+		}
+	}
 }
 
 void
