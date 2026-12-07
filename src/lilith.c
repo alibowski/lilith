@@ -2318,11 +2318,12 @@ pantoclient(Client *c)
 void
 focusdir(const Arg *arg)
 {
-	Client *c, *sel, *best = NULL;
-	double scx, scy, dx, dy, prim, perp, score, bestscore = 0, s;
+	Client *c, *sel, *best = NULL, *near = NULL;
+	double scx, scy, dx, dy, prim, perp, gap, score, bestscore = 0, nearscore = 0, s;
+	double slo, shi, clo, chi;
 	Monitor *m = selmon;
 
-	if (!m)
+	if (!m || arg->ui > 3)
 		return;
 	sel = focustop(m);
 	if (sel && sel->isfullscreen && !client_has_children(sel))
@@ -2341,23 +2342,40 @@ focusdir(const Arg *arg)
 			continue;
 		dx = c->geom.x + c->geom.width / 2.0 - scx;
 		dy = c->geom.y + c->geom.height / 2.0 - scy;
-
-		switch (arg->ui) {
-		case 0: prim = -dy; perp = fabs(dx); break;
-		case 1: prim = -dx; perp = fabs(dy); break;
-		case 2: prim =  dy; perp = fabs(dx); break;
-		case 3: prim =  dx; perp = fabs(dy); break;
-		default: return;
-		}
+		prim = arg->ui == 0 ? -dy : arg->ui == 1 ? -dx : arg->ui == 2 ? dy : dx;
+		perp = arg->ui == 0 || arg->ui == 2 ? fabs(dx) : fabs(dy);
 		if (prim <= 0)
 			continue;
 
-		score = prim + 2 * perp;
-		if (!best || score < bestscore) {
-			best = c;
-			bestscore = score;
+		if (arg->ui == 0 || arg->ui == 2) {
+			slo = sel ? sel->geom.x : scx;
+			shi = sel ? sel->geom.x + sel->geom.width : scx;
+			clo = c->geom.x;
+			chi = c->geom.x + c->geom.width;
+		} else {
+			slo = sel ? sel->geom.y : scy;
+			shi = sel ? sel->geom.y + sel->geom.height : scy;
+			clo = c->geom.y;
+			chi = c->geom.y + c->geom.height;
+		}
+		gap = MAX(0.0, MAX(clo - shi, slo - chi));
+
+		if (prim > perp) {
+			score = prim + 3 * gap;
+			if (!best || score < bestscore) {
+				best = c;
+				bestscore = score;
+			}
+		} else {
+			score = perp / prim;
+			if (!near || score < nearscore) {
+				near = c;
+				nearscore = score;
+			}
 		}
 	}
+	if (!best)
+		best = near;
 	if (!best)
 		return;
 
