@@ -489,6 +489,7 @@ static void maximize_toggle(Client *c);
 static void fillmax_toggle(Client *c);
 static int fillmax_active(Client *c);
 static void fillmax_clear(Client *c);
+static void fillmax_unplace(Client *o, int t);
 static void push_release(Client *c);
 static void push_resolve(Client *src);
 static int fillmax_member(Client *o, Monitor *m);
@@ -4981,6 +4982,13 @@ push_resolve(Client *src)
 	if (!m || src->isfullscreen || client_is_unmanaged(src)
 			|| !client_surface(src) || !client_surface(src)->mapped)
 		return;
+	wl_list_for_each(o, &clients, link)
+		if (o != src && o->fillmax && fillmax_member(o, m)
+				&& o->geom.x < src->geom.x + src->geom.width
+				&& src->geom.x < o->geom.x + o->geom.width
+				&& o->geom.y < src->geom.y + src->geom.height
+				&& src->geom.y < o->geom.y + o->geom.height)
+			fillmax_unplace(o, getcurrenttag(m));
 	q[tail++] = src;
 	while (head < tail && moves < MAXQ) {
 		a = q[head++];
