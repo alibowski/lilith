@@ -5744,14 +5744,9 @@ urgent(struct wl_listener *listener, void *data)
 	struct wlr_xdg_activation_v1_request_activate_event *event = data;
 	Client *c = NULL;
 	toplevel_from_wlr_surface(event->surface, &c, NULL);
-	if (!c || c == focustop(selmon))
+	if (!c || client_is_unmanaged(c))
 		return;
-
-	c->isurgent = 1;
-	printstatus();
-
-	if (client_surface(c)->mapped)
-		client_set_border_color(c, urgent_inner_border_color, urgent_outer_border_color);
+	ipc_focus(c->id);
 }
 
 void
