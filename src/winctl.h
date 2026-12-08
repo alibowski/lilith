@@ -417,7 +417,8 @@ winctl_bar_offset(Client *c, int *dx, int *dy)
 	Monitor *m = c->mon;
 
 	*dx = m->m.x + m->m.width / 2 - (c->vis.x + c->vis.width / 2);
-	*dy = m->m.y - (c->vis.y + c->vis.height / 2);
+	*dy = (minimizetodock ? m->m.y + m->m.height : m->m.y)
+		- (c->vis.y + c->vis.height / 2);
 }
 
 static void

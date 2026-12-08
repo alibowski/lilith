@@ -805,6 +805,12 @@ static struct wlr_scene_rect *spawnregion_border[8] = {NULL, NULL, NULL, NULL, N
 #ifndef restorebezier
 #define restorebezier ".05,.7,.1,1"
 #endif
+#ifndef minimizetodock
+#define minimizetodock 1
+#endif
+#ifndef openrise
+#define openrise 0.0
+#endif
 #ifndef minimizescale
 #define minimizescale 0.2
 #endif
@@ -3581,7 +3587,8 @@ static void
 openanim_spawn(Client *c)
 {
 	if (animateopen)
-		openanim_spawn_ex(c, openduration, openbezier, openscale, openalpha, 0, 0);
+		openanim_spawn_ex(c, openduration, openbezier, openscale, openalpha, 0,
+				c->mon ? (int)llround((double)c->geom.height * c->mon->zoom_scale * openrise) : 0);
 }
 
 void
