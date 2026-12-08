@@ -186,6 +186,7 @@ typedef struct Client {
 	double ctl_a, ctl_a0;
 	int ctl_on, ctl_fading, ctl_variant;
 	uint64_t ctl_ms;
+	struct wlr_foreign_toplevel_handle_v1 *ftl;
 } Client;
 
 typedef struct {
@@ -820,6 +821,7 @@ static struct wlr_scene_rect *spawnregion_border[8] = {NULL, NULL, NULL, NULL, N
 #include "wallpaper.h"
 #include "bar.h"
 #include "ipc.h"
+#include "toplevel_export.h"
 
 void
 applybounds(Client *c, struct wlr_box *bbox)
@@ -3520,6 +3522,7 @@ mapnotify(struct wl_listener *listener, void *data)
 	client_get_geometry(c, &c->geom);
 	if (!c->id)
 		c->id = ++lastid;
+	ftl_map(c);
 
 	if (client_is_unmanaged(c)) {
 		wlr_scene_node_reparent(&c->scene->node, layers[LyrFloat]);
@@ -4488,6 +4491,7 @@ setup(void)
 	wlr_screencopy_manager_v1_create(dpy);
 	wlr_ext_image_copy_capture_manager_v1_create(dpy, 1);
 	wlr_ext_output_image_capture_source_manager_v1_create(dpy, 1);
+	toplevel_export_setup();
 	wlr_data_control_manager_v1_create(dpy);
 	wlr_ext_data_control_manager_v1_create(dpy, 1);
 	wlr_primary_selection_v1_device_manager_create(dpy);
@@ -5479,6 +5483,7 @@ void
 unmapnotify(struct wl_listener *listener, void *data)
 {
 	Client *c = wl_container_of(listener, c, unmap);
+	ftl_unmap(c);
 	c->inertia = 0;
 	if (c->geoanim) {
 		c->geoanim = 0;
@@ -5608,6 +5613,7 @@ void
 updatetitle(struct wl_listener *listener, void *data)
 {
 	Client *c = wl_container_of(listener, c, set_title);
+	ftl_update(c);
 	if (c == focustop(c->mon))
 		printstatus();
 }

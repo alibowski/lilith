@@ -24,7 +24,8 @@ lilith.o: lilith.c client.h fx.h wallpaper.h bar.h stb_image.h config.h config.m
 	config/config_input.h config/config_keys.h ipc.h cursor-shape-v1-protocol.h \
 	pointer-constraints-unstable-v1-protocol.h wlr-layer-shell-unstable-v1-protocol.h \
 	wlr-output-power-management-unstable-v1-protocol.h xdg-shell-protocol.h \
-	tablet-v2-protocol.h ext-image-copy-capture-v1-protocol.h
+	tablet-v2-protocol.h ext-image-copy-capture-v1-protocol.h toplevel_export.h \
+	hyprland-toplevel-export-v1-protocol.h hyprland-toplevel-export-v1-protocol.c
 util.o: util.c util.h
 
 WAYLAND_SCANNER   = `$(PKG_CONFIG) --variable=wayland_scanner wayland-scanner`
@@ -51,8 +52,14 @@ tablet-v2-protocol.h:
 ext-image-copy-capture-v1-protocol.h:
 	$(WAYLAND_SCANNER) server-header \
 		$(WAYLAND_PROTOCOLS)/staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml $@
+hyprland-toplevel-export-v1-protocol.h:
+	$(WAYLAND_SCANNER) server-header \
+		protocols/hyprland-toplevel-export-v1.xml $@
+hyprland-toplevel-export-v1-protocol.c:
+	$(WAYLAND_SCANNER) private-code \
+		protocols/hyprland-toplevel-export-v1.xml $@
 clean:
-	rm -f lilith *.o *-protocol.h lilith-*.tar.gz
+	rm -f lilith *.o *-protocol.h *-protocol.c lilith-*.tar.gz
 
 dist: clean
 	mkdir -p lilith-$(VERSION)
