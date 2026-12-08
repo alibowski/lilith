@@ -3930,8 +3930,14 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
 			sx = (cursor->x - (scene_x + bw_s)) * cw / (double)inner_w;
 			sy = (cursor->y - (scene_y + bw_s)) * ch / (double)inner_h;
 		} else {
-			sx = cursor->x - w->geom.x;
-			sy = cursor->y - w->geom.y;
+			sx = cursor->x - w->geom.x - w->bw;
+			sy = cursor->y - w->geom.y - w->bw;
+		}
+		if (w && !l) {
+			struct wlr_box clip;
+			client_get_clip(w, &clip);
+			sx += clip.x;
+			sy += clip.y;
 		}
 	}
 
@@ -5888,20 +5894,15 @@ xytonode(double x, double y, struct wlr_surface **psurface,
 			&& c->mon && fabs(c->mon->zoom_scale - 1.0) >= 1e-9 && nx && ny) {
 		Monitor *m = c->mon;
 		double s = m->zoom_scale;
-		if (surface == client_surface(c)) {
-			int scene_x = (int)llround((double)c->geom.x * s + m->zoom_pan_x);
-			int scene_y = (int)llround((double)c->geom.y * s + m->zoom_pan_y);
-			int bw_s    = MAX(1, (int)llround((double)c->bw * s));
-			int gw_s    = (int)llround((double)c->geom.width  * s);
-			int gh_s    = (int)llround((double)c->geom.height * s);
-			int inner_w = MAX(1, gw_s - 2 * bw_s);
-			int inner_h = MAX(1, gh_s - 2 * bw_s);
-			double cw   = (double)MAX(1, c->geom.width  - 2 * c->bw);
-			double ch   = (double)MAX(1, c->geom.height - 2 * c->bw);
-			double ox   = (double)(scene_x + bw_s);
-			double oy   = (double)(scene_y + bw_s);
-			*nx = (x - ox) * cw / (double)inner_w;
-			*ny = (y - oy) * ch / (double)inner_h;
+		int buf_x, buf_y, nat_w, nat_h;
+		struct wlr_scene_buffer *buf = node && node->type == WLR_SCENE_NODE_BUFFER
+				? wlr_scene_buffer_from_node(node) : NULL;
+		if (surface == client_surface(c) && buf && wlr_scene_node_coords(node, &buf_x, &buf_y)
+				&& scene_buffer_natural_size(buf, &nat_w, &nat_h)) {
+			struct wlr_box clip;
+			client_get_clip(c, &clip);
+			*nx = (x - buf_x) * nat_w / (double)(buf->dst_width > 0 ? buf->dst_width : nat_w) + clip.x;
+			*ny = (y - buf_y) * nat_h / (double)(buf->dst_height > 0 ? buf->dst_height : nat_h) + clip.y;
 		} else {
 			int abs_nx = 0, abs_ny = 0;
 			if (node && wlr_scene_node_coords(node, &abs_nx, &abs_ny)) {
