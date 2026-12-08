@@ -179,6 +179,9 @@ typedef struct Client {
 	int ga_bwp;
 	uint64_t ga_start;
 	struct wlr_box vis, ga_from;
+	struct wlr_buffer *ga_held;
+	int ga_held_w, ga_held_h, ga_acked_w, ga_acked_h;
+	uint64_t ga_hold_until;
 	int minimized;
 	uint64_t min_seq;
 	struct wl_listener minimize;
@@ -551,6 +554,9 @@ static void geoanim_begin(Client *c);
 static double geoanim_ease(Client *c);
 static void geoanim_end(Client *c);
 static void geoanim_step(Monitor *m);
+static void geoanim_hold_commit(Client *c);
+static void geoanim_hold_release(Client *c);
+static void geoanim_hold_apply(Monitor *m);
 static void closeanim_step(Monitor *m);
 static void closeanim_flush(Monitor *m);
 static void openanim_reveal(Client *c);
@@ -1536,7 +1542,8 @@ commitnotify(struct wl_listener *listener, void *data)
 
 	if (c->resize && c->resize <= c->surface.xdg->current.configure_serial)
 		c->resize = 0;
-	if (c->geoanim && !c->resize && geoanim_ease(c) >= 1.0)
+	geoanim_hold_commit(c);
+	if (c->geoanim && !c->resize && !c->ga_hold_until && geoanim_ease(c) >= 1.0)
 		geoanim_end(c);
 
 	if (c->mon && fabs(c->mon->zoom_scale - 1.0) >= 1e-9)
@@ -2809,6 +2816,16 @@ geoanim_begin(Client *c)
 	c->ga_from = c->vis;
 	c->ga_start = lilith_monotonic_ms();
 	c->geoanim = 1;
+#ifdef XWAYLAND
+	if (!client_is_x11(c))
+#endif
+	if (!c->ga_held && client_surface(c)->buffer) {
+		c->ga_held = wlr_buffer_lock(&client_surface(c)->buffer->base);
+		c->ga_held_w = client_surface(c)->current.width;
+		c->ga_held_h = client_surface(c)->current.height;
+		c->ga_acked_w = c->surface.xdg->toplevel->current.width;
+		c->ga_acked_h = c->surface.xdg->toplevel->current.height;
+	}
 	wlr_output_schedule_frame(c->mon->wlr_output);
 }
 
@@ -2819,6 +2836,7 @@ geoanim_end(Client *c)
 		return;
 	c->geoanim = 0;
 	geoanims--;
+	geoanim_hold_release(c);
 	if (!c->mon || !client_surface(c)->mapped)
 		return;
 	geoanim_set_clip(c);
@@ -2838,7 +2856,7 @@ geoanim_step(Monitor *m)
 		if (!c->geoanim || c->mon != m)
 			continue;
 		if (geoanim_ease(c) >= 1.0) {
-			if (!c->resize)
+			if (!c->resize && !c->ga_hold_until)
 				geoanim_end(c);
 			continue;
 		}
@@ -2847,6 +2865,99 @@ geoanim_step(Monitor *m)
 	}
 	if (busy)
 		wlr_output_schedule_frame(m->wlr_output);
+}
+
+typedef struct {
+	Client *c;
+	struct wlr_scene_buffer *found;
+} GeoanimMainBuffer;
+
+static void
+geoanim_find_main(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
+{
+	GeoanimMainBuffer *q = data;
+	struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(buf);
+
+	(void)sx; (void)sy;
+	if (ss && ss->surface == client_surface(q->c))
+		q->found = buf;
+}
+
+static struct wlr_scene_buffer *
+geoanim_main_buffer(Client *c)
+{
+	GeoanimMainBuffer q = { c, NULL };
+
+	if (c->scene_surface)
+		wlr_scene_node_for_each_buffer(&c->scene_surface->node, geoanim_find_main, &q);
+	return q.found;
+}
+
+void
+geoanim_hold_release(Client *c)
+{
+	struct wlr_scene_buffer *buf;
+	struct wlr_surface *s = client_surface(c);
+
+	if (c->ga_hold_until && (buf = geoanim_main_buffer(c)) && s && s->buffer)
+		wlr_scene_buffer_set_buffer(buf, &s->buffer->base);
+	c->ga_hold_until = 0;
+	if (c->ga_held)
+		wlr_buffer_unlock(c->ga_held);
+	c->ga_held = NULL;
+	c->ga_acked_w = c->ga_acked_h = 0;
+}
+
+void
+geoanim_hold_commit(Client *c)
+{
+	struct wlr_surface *s = client_surface(c);
+	int sw = s->current.width, sh = s->current.height;
+	int aw = c->surface.xdg->toplevel->current.width;
+	int ah = c->surface.xdg->toplevel->current.height;
+
+	if (!c->geoanim || !s->buffer) {
+		geoanim_hold_release(c);
+		return;
+	}
+	if (c->ga_hold_until) {
+		c->ga_hold_until = 0;
+	} else if (c->ga_held && aw > 0 && ah > 0
+			&& (aw != c->ga_acked_w || ah != c->ga_acked_h)
+			&& (sw != c->ga_held_w || sh != c->ga_held_h)) {
+		c->ga_hold_until = lilith_monotonic_ms() + 60;
+		c->ga_acked_w = aw;
+		c->ga_acked_h = ah;
+		if (c->mon)
+			wlr_output_schedule_frame(c->mon->wlr_output);
+		return;
+	}
+	if (c->ga_held)
+		wlr_buffer_unlock(c->ga_held);
+	c->ga_held = wlr_buffer_lock(&s->buffer->base);
+	c->ga_held_w = sw;
+	c->ga_held_h = sh;
+	c->ga_acked_w = aw;
+	c->ga_acked_h = ah;
+}
+
+void
+geoanim_hold_apply(Monitor *m)
+{
+	Client *c;
+	struct wlr_scene_buffer *buf;
+
+	wl_list_for_each(c, &clients, link) {
+		if (!c->ga_hold_until || c->mon != m)
+			continue;
+		if (lilith_monotonic_ms() >= c->ga_hold_until) {
+			geoanim_hold_release(c);
+			continue;
+		}
+		if ((buf = geoanim_main_buffer(c)) && buf->buffer != c->ga_held)
+			wlr_scene_buffer_set_buffer(buf, c->ga_held);
+		wlr_output_schedule_frame(m->wlr_output);
+	}
 }
 
 typedef struct {
@@ -4047,6 +4158,7 @@ rendermon(struct wl_listener *listener, void *data)
 
 	closeanim_step(m);
 	geoanim_step(m);
+	geoanim_hold_apply(m);
 	winctl_step(m);
 
 	tagslide_step(m);
@@ -5489,6 +5601,7 @@ unmapnotify(struct wl_listener *listener, void *data)
 		c->geoanim = 0;
 		geoanims--;
 	}
+	geoanim_hold_release(c);
 	c->vis.width = c->vis.height = 0;
 	if (c == grabc) {
 		cursor_mode = CurNormal;
