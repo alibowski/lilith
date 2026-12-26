@@ -463,6 +463,7 @@ static void moveresize(const Arg *arg);
 static void outputmgrapply(struct wl_listener *listener, void *data);
 static void outputmgrapplyortest(struct wlr_output_configuration_v1 *config, int test);
 static void outputmgrtest(struct wl_listener *listener, void *data);
+static void pointer_refresh(void);
 static void pointerfocus(Client *c, struct wlr_surface *surface,
 		double sx, double sy, uint32_t time);
 static void printstatus(void);
@@ -653,6 +654,7 @@ static struct wlr_seat *seat;
 static KeyboardGroup *kb_group;
 static unsigned int nvirtkeyboards;
 static unsigned int cursor_mode;
+static int pointer_stale;
 static Client *grabc;
 static int grabcx, grabcy;
 static double resize_grab_world_x = 0.0;
@@ -1193,6 +1195,9 @@ buttonpress(struct wl_listener *listener, void *data)
 	Monitor *barmon;
 
 	wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
+
+	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED)
+		pointer_refresh();
 
 	click = ClkRoot;
 	xytonode(cursor->x, cursor->y, NULL, &c, &l, NULL, NULL);
@@ -4071,6 +4076,16 @@ outputmgrtest(struct wl_listener *listener, void *data)
 }
 
 void
+pointer_refresh(void)
+{
+	if (cursor_mode != CurNormal || seat->drag || active_constraint)
+		return;
+	pointer_stale = 0;
+	motionnotify(0, NULL, 0, 0, 0, 0);
+	wlr_seat_pointer_notify_frame(seat);
+}
+
+void
 pointerfocus(Client *c, struct wlr_surface *surface, double sx, double sy,
 		uint32_t time)
 {
@@ -4191,6 +4206,8 @@ rendermon(struct wl_listener *listener, void *data)
 
 	if (fabs(m->zoom_scale - 1.0) > 1e-5)
 		zoom_apply(m);
+	if (pointer_stale)
+		pointer_refresh();
 
 	fx_frame(m);
 
@@ -7120,6 +7137,8 @@ zoom_update_scene_client(Client *c)
 		gw = MAX(1 + 2 * bw_pos, c->ga_from.width  + (int)llround((gw - c->ga_from.width)  * e));
 		gh = MAX(1 + 2 * bw_pos, c->ga_from.height + (int)llround((gh - c->ga_from.height) * e));
 	}
+	if (c->vis.x != x || c->vis.y != y || c->vis.width != gw || c->vis.height != gh)
+		pointer_stale = 1;
 	c->vis = (struct wlr_box){ x, y, gw, gh };
 	c->ga_bwp = bw_pos;
 
